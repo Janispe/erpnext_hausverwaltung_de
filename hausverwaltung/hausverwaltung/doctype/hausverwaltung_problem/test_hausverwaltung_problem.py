@@ -52,7 +52,10 @@ class TestHausverwaltungProblem(TestCase):
 
 		with (
 			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.cache", cache),
-			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.sql", return_value=locked_rows) as sql,
+			patch(
+				"hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.sql",
+				side_effect=[locked_rows, []],
+			) as sql,
 			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.set_value") as set_value,
 			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.get_doc") as get_doc,
 		):
@@ -71,4 +74,41 @@ class TestHausverwaltungProblem(TestCase):
 		self.assertEqual(
 			summary,
 			{"detected": 2, "created": 1, "updated": 1, "reopened": 1, "resolved": 1},
+		)
+
+	def test_sync_detected_problems_retries_query_deadlock_with_fresh_transaction(self) -> None:
+		from contextlib import nullcontext
+		from unittest.mock import MagicMock
+
+		import frappe
+
+		cache = MagicMock()
+		cache.lock.return_value = nullcontext()
+		key = _problem_key("Mail-Archiv", "folder:1")
+		locked_rows = [{"name": "HVP-1", "problem_schluessel": key, "status": "Offen"}]
+		flags = frappe._dict(in_test=False)
+
+		with (
+			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.cache", cache),
+			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.flags", flags),
+			patch(
+				"hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.sql",
+				side_effect=[frappe.QueryDeadlockError("1020"), locked_rows],
+			),
+			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.rollback") as rollback,
+			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.commit") as commit,
+			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.set_value") as set_value,
+			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.time.sleep"),
+		):
+			summary = sync_detected_problems(
+				"Mail-Archiv",
+				[{"key": "folder:1", "title": "Ordner fehlt"}],
+			)
+
+		rollback.assert_called_once_with()
+		commit.assert_called_once_with()
+		set_value.assert_called_once()
+		self.assertEqual(
+			summary,
+			{"detected": 1, "created": 0, "updated": 1, "reopened": 0, "resolved": 0},
 		)
