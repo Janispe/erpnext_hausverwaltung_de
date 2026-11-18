@@ -88,8 +88,40 @@ class TestMietvertragsbuilder(unittest.TestCase):
 					Path(mietvertragsbuilder._resolve_attachment_path("/files/hausordnung.pdf")),
 					public_attachment.resolve(),
 				)
+				# Private URLs without a matching File record must fail closed even if present on disk.
+				self.assertIsNone(mietvertragsbuilder._resolve_attachment_path("/private/files/nachtrag.pdf"))
+				self.assertIsNone(
+					mietvertragsbuilder._resolve_attachment_path("/files/../private/files/nachtrag.pdf")
+				)
 				self.assertIsNone(mietvertragsbuilder._resolve_attachment_path("FILE-MISSING"))
 				self.assertIsNone(mietvertragsbuilder._resolve_attachment_path("/files/../../etc/passwd"))
+
+			# Normalized private legacy URLs with a matching authorized File record do resolve cleanly.
+			private_file_doc.check_permission.reset_mock()
+			with (
+				patch.object(mietvertragsbuilder.frappe, "get_site_path", side_effect=fake_get_site_path),
+				patch.object(
+					mietvertragsbuilder.frappe,
+					"get_all",
+					return_value=[{"name": "FILE-PRIV-01", "is_private": 1}],
+				) as get_all,
+				patch.object(
+					mietvertragsbuilder.frappe,
+					"get_doc",
+					return_value=private_file_doc,
+				),
+			):
+				self.assertEqual(
+					mietvertragsbuilder._resolve_attachment("/private/files/./nachtrag.pdf"),
+					(str(private_attachment.resolve()), True),
+				)
+			get_all.assert_called_once_with(
+				"File",
+				filters={"file_url": "/private/files/nachtrag.pdf"},
+				fields=["name", "is_private"],
+				limit=0,
+			)
+			private_file_doc.check_permission.assert_called_once_with("read")
 
 	def test_resolve_attachment_path_propagates_file_read_permission_error(self) -> None:
 		private_doc = SimpleNamespace(

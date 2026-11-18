@@ -2,6 +2,7 @@ from html import escape
 from io import BytesIO
 import os
 from pathlib import Path
+import posixpath
 
 import frappe
 from frappe import safe_eval
@@ -42,30 +43,51 @@ def _resolve_file_url_path(file_url: str | None, *, is_private: int = 0) -> str 
 	return candidate if os.path.isfile(candidate) else None
 
 
+def _authorize_file_url(file_url: str) -> tuple[str, bool] | None:
+	"""Normalize a Frappe file_url and require an authorized File record for private paths."""
+	canonical_url = "/" + posixpath.normpath(file_url).lstrip("/")
+	if not canonical_url.startswith(("/files/", "/private/files/")):
+		return None
+
+	file_rows = frappe.get_all(
+		"File",
+		filters={"file_url": canonical_url},
+		fields=["name", "is_private"],
+		limit=0,
+	)
+	is_private_url = canonical_url.startswith("/private/files/")
+	if not file_rows:
+		# Fail closed: private bytes are never read directly from disk without a File record.
+		return None if is_private_url else (canonical_url, False)
+
+	last_perm_error: Exception | None = None
+	for row in file_rows:
+		file_doc = frappe.get_doc("File", row["name"])
+		try:
+			file_doc.check_permission("read")
+		except frappe.PermissionError as exc:
+			last_perm_error = exc
+			continue
+		is_private = bool(int(getattr(file_doc, "is_private", 0) or 0)) or is_private_url
+		return canonical_url, is_private
+
+	if last_perm_error is not None:
+		raise last_perm_error
+	return None
+
+
 def _resolve_attachment(link_value: str | None) -> tuple[str, bool] | None:
 	"""Resolve TextBaustein.link_auty to ``(disk_path, is_private)`` with File read checks."""
 	clean = (link_value or "").strip()
 	if not clean:
 		return None
 
-	if clean.startswith(("/files/", "/private/files/")):
-		file_rows = frappe.get_all(
-			"File",
-			filters={"file_url": clean},
-			fields=["name", "is_private"],
-			limit=1,
-		)
-		if file_rows:
-			file_doc = frappe.get_doc("File", file_rows[0]["name"])
-			file_doc.check_permission("read")
-			is_private = bool(int(getattr(file_doc, "is_private", 0) or 0)) or clean.startswith(
-				"/private/files/"
-			)
-		else:
-			is_private = clean.startswith("/private/files/")
-			if is_private:
-				frappe.has_permission("File", "read", throw=True)
-		path = _resolve_file_url_path(clean, is_private=1 if is_private else 0)
+	if clean.startswith("/"):
+		authorized = _authorize_file_url(clean)
+		if not authorized:
+			return None
+		canonical_url, is_private = authorized
+		path = _resolve_file_url_path(canonical_url, is_private=1 if is_private else 0)
 		return (path, is_private) if path else None
 
 	if not frappe.db.exists("File", clean):
