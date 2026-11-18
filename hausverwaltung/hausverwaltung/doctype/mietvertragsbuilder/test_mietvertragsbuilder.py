@@ -302,6 +302,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				"doctype": "User",
 				"email": f"mvb-a-{suffix}@example.invalid",
 				"first_name": "Builder A",
+				"user_type": "System User",
 				"enabled": 1,
 				"send_welcome_email": 0,
 				"roles": [{"role": "System Manager"}],
@@ -310,6 +311,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				"doctype": "User",
 				"email": f"mvb-b-{suffix}@example.invalid",
 				"first_name": "Builder B",
+				"user_type": "System User",
 				"enabled": 1,
 				"send_welcome_email": 0,
 				"roles": [{"role": "System Manager"}],
@@ -346,6 +348,8 @@ class TestMietvertragsbuilder(unittest.TestCase):
 			self.assertFalse(generated_file.attached_to_name)
 			self.assertTrue(generated_file.is_downloadable())
 
+			frappe.set_user("Administrator")
+			frappe.share.add("Mietvertragsbuilder", builder.name, user_b.name, read=1, notify=0)
 			frappe.set_user(user_b.name)
 			self.assertTrue(frappe.has_permission("Mietvertragsbuilder", "read", doc=builder))
 			self.assertFalse(frappe.has_permission("File", "read", doc=private_annex))
