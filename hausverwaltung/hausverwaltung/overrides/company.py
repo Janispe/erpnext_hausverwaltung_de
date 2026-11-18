@@ -7,9 +7,11 @@ from frappe.utils.nestedset import get_root_of
 class CompanyDepartmentRootMixin:
 	def create_default_departments(self):
 		if not get_root_of("Department"):
+			translate = getattr(frappe, "_", None)
+			root_name = translate("All Departments") if callable(translate) else "All Departments"
 			root = frappe.get_doc({
 				"doctype": "Department",
-				"department_name": "All Departments",
+				"department_name": root_name,
 				"company": "",
 				"is_group": 1,
 				"parent_department": "",

@@ -96,6 +96,8 @@ def set_mistral_api_key(value: str) -> dict:
 	Geht am Doc-Lifecycle vorbei und überschreibt nur das Password-Feld —
 	robust gegen das ``settings.save()``-Reset-Problem.
 	"""
+	frappe.only_for("System Manager")
+	frappe.has_permission("Hausverwaltung Einstellungen", "write", throw=True)
 	from frappe.utils.password import set_encrypted_password
 
 	clean = (value or "").strip()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 from typing import Any
@@ -32,89 +33,123 @@ def _fallback_problem_type_code(source: str, problem_type: str) -> str:
 	return f"generic.{hashlib.sha256(payload).hexdigest()[:16]}"
 
 
+def _sync_source_lock(source: str):
+	cache = getattr(frappe, "cache", None)
+	lock_fn = getattr(cache, "lock", None)
+	if callable(lock_fn):
+		return lock_fn(f"hv-problem-sync:{source[:140]}", timeout=30, blocking_timeout=15)
+	return nullcontext()
+
+
 def sync_detected_problems(source: str, findings: list[dict[str, Any]]) -> dict[str, int]:
 	"""Idempotently synchronize all current findings of one problem source."""
 	if not source:
 		raise ValueError("Eine Problemquelle ist erforderlich.")
 
 	now = now_datetime()
+	source_name = source[:140]
 	detected_keys: set[str] = set()
 	created = 0
 	reopened = 0
 	updated = 0
-	for finding in findings:
-		stable_key = str(finding.get("key") or "").strip()
-		if not stable_key:
-			raise ValueError("Jeder Problembefund benötigt einen stabilen Schlüssel.")
-		problem_key = _problem_key(source, stable_key)
-		detected_keys.add(problem_key)
-		values = {
-			"titel": str(finding.get("title") or stable_key)[:140],
-			"schweregrad": str(finding.get("severity") or "Warnung"),
-			"problemtyp": str(finding.get("problem_type") or "Allgemein")[:140],
-			"problemtyp_code": str(
-				finding.get("problem_code")
-				or _fallback_problem_type_code(
-					source, str(finding.get("problem_type") or "Allgemein")
-				)
-			)[:140],
-			"quelle": source[:140],
-			"zuletzt_erkannt_am": now,
-			"bezug_doctype": str(finding.get("reference_doctype") or ""),
-			"bezug_name": str(finding.get("reference_name") or ""),
-			"weiterer_bezug_doctype": str(finding.get("secondary_doctype") or ""),
-			"weiterer_bezug_name": str(finding.get("secondary_name") or ""),
-			"beschreibung": str(finding.get("description") or finding.get("title") or stable_key),
-			"details_json": json.dumps(
-				finding.get("details") or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-			),
-		}
-		existing_name = frappe.db.get_value(
-			"Hausverwaltung Problem", {"problem_schluessel": problem_key}, "name"
-		)
-		if not existing_name:
-			frappe.get_doc(
-				{
-					"doctype": "Hausverwaltung Problem",
-					"problem_schluessel": problem_key,
-					"status": "Offen",
-					"erkannt_am": now,
-					**values,
-				}
-			).insert(ignore_permissions=True)
-			created += 1
-			continue
-
-		status = frappe.db.get_value("Hausverwaltung Problem", existing_name, "status")
-		if status == "Behoben":
-			values.update({"status": "Offen", "behoben_am": None, "loesung": ""})
-			reopened += 1
-		frappe.db.set_value("Hausverwaltung Problem", existing_name, values, update_modified=False)
-		updated += 1
-
 	resolved = 0
-	open_rows = frappe.get_all(
-		"Hausverwaltung Problem",
-		filters={"quelle": source, "status": ["in", sorted(OPEN_STATUSES)]},
-		fields=["name", "problem_schluessel"],
-		limit_page_length=0,
-	)
-	for row in open_rows:
-		if row.problem_schluessel in detected_keys:
-			continue
-		frappe.db.set_value(
-			"Hausverwaltung Problem",
-			row.name,
-			{
-				"status": "Behoben",
-				"behoben_am": now,
-				"loesung": _(
-					"Automatisch behoben: Der Befund ist bei der letzten Prüfung nicht mehr aufgetreten."
-				),
-			},
-			update_modified=False,
+
+	with _sync_source_lock(source_name):
+		existing_rows = (
+			frappe.db.sql(
+				"""
+				SELECT name, problem_schluessel, status
+				FROM `tabHausverwaltung Problem`
+				WHERE quelle = %s
+				ORDER BY name ASC
+				FOR UPDATE
+				""",
+				(source_name,),
+				as_dict=True,
+			)
+			or []
 		)
-		resolved += 1
+		existing_by_key = {row["problem_schluessel"]: row for row in existing_rows}
+
+		for finding in findings:
+			stable_key = str(finding.get("key") or "").strip()
+			if not stable_key:
+				raise ValueError("Jeder Problembefund benötigt einen stabilen Schlüssel.")
+			problem_key = _problem_key(source, stable_key)
+			detected_keys.add(problem_key)
+			values = {
+				"titel": str(finding.get("title") or stable_key)[:140],
+				"schweregrad": str(finding.get("severity") or "Warnung"),
+				"problemtyp": str(finding.get("problem_type") or "Allgemein")[:140],
+				"problemtyp_code": str(
+					finding.get("problem_code")
+					or _fallback_problem_type_code(
+						source, str(finding.get("problem_type") or "Allgemein")
+					)
+				)[:140],
+				"quelle": source_name,
+				"zuletzt_erkannt_am": now,
+				"bezug_doctype": str(finding.get("reference_doctype") or ""),
+				"bezug_name": str(finding.get("reference_name") or ""),
+				"weiterer_bezug_doctype": str(finding.get("secondary_doctype") or ""),
+				"weiterer_bezug_name": str(finding.get("secondary_name") or ""),
+				"beschreibung": str(finding.get("description") or finding.get("title") or stable_key),
+				"details_json": json.dumps(
+					finding.get("details") or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+				),
+			}
+			existing = existing_by_key.get(problem_key)
+			if existing is None:
+				key_rows = (
+					frappe.db.sql(
+						"""
+						SELECT name, problem_schluessel, status
+						FROM `tabHausverwaltung Problem`
+						WHERE problem_schluessel = %s
+						FOR UPDATE
+						""",
+						(problem_key,),
+						as_dict=True,
+					)
+					or []
+				)
+				existing = key_rows[0] if key_rows else None
+
+			if not existing:
+				frappe.get_doc(
+					{
+						"doctype": "Hausverwaltung Problem",
+						"problem_schluessel": problem_key,
+						"status": "Offen",
+						"erkannt_am": now,
+						**values,
+					}
+				).insert(ignore_permissions=True)
+				created += 1
+				continue
+
+			if existing.get("status") == "Behoben":
+				values.update({"status": "Offen", "behoben_am": None, "loesung": ""})
+				reopened += 1
+			frappe.db.set_value("Hausverwaltung Problem", existing["name"], values, update_modified=False)
+			updated += 1
+
+		for row in existing_rows:
+			if row.get("status") not in OPEN_STATUSES or row["problem_schluessel"] in detected_keys:
+				continue
+			frappe.db.set_value(
+				"Hausverwaltung Problem",
+				row["name"],
+				{
+					"status": "Behoben",
+					"behoben_am": now,
+					"loesung": _(
+						"Automatisch behoben: Der Befund ist bei der letzten Prüfung nicht mehr aufgetreten."
+					),
+				},
+				update_modified=False,
+			)
+			resolved += 1
 
 	return {
 		"detected": len(findings),

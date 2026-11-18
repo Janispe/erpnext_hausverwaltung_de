@@ -1,12 +1,18 @@
 frappe.ui.form.on("Mietvertragsbuilder", {
 	refresh(frm) {
-		frm.add_custom_button("Mietvertrag als PDF", () => {
-			frappe.call({
-				method: "hausverwaltung.hausverwaltung.doctype.mietvertragsbuilder.mietvertragsbuilder.generiere_mietvertrag_pdf",
-				args: { docname: frm.doc.name },
+		frm.add_custom_button(__("Mietvertrag als PDF"), () => {
+			if (frm.is_new() || frm.is_dirty()) {
+				frappe.msgprint(__("Bitte den Mietvertragsbuilder zuerst speichern."));
+				return;
+			}
+			frm.call({
+				doc: frm.doc,
+				method: "generiere_mietvertrag_pdf",
+				freeze: true,
 				callback: (r) => {
 					if (r.message) {
-						window.open(r.message);
+						frm.reload_doc();
+						window.open(r.message, "_blank");
 					}
 				},
 			});

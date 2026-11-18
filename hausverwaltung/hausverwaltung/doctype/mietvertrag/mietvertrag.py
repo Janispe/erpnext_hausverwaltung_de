@@ -868,6 +868,8 @@ def _get_wohnung_immobilie(wohnung: str | None) -> str | None:
 
 @frappe.whitelist()
 def update_statuses_for_list() -> dict:
+	frappe.only_for(("System Manager", "Hausverwalter"))
+	frappe.has_permission("Mietvertrag", "write", throw=True)
 	updated = 0
 	has_immobilie_column = frappe.db.has_column("Mietvertrag", "immobilie")
 	fields = ["name", "wohnung", "von", "bis", "status", "docstatus"]
