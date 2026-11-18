@@ -103,7 +103,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				patch.object(
 					mietvertragsbuilder.frappe,
 					"get_all",
-					return_value=[{"name": "FILE-PRIV-01", "is_private": 1}],
+					return_value=[{"name": "FILE-PRIV-01", "file_url": "/private/files/nachtrag.pdf", "is_private": 1}],
 				) as get_all,
 				patch.object(
 					mietvertragsbuilder.frappe,
@@ -118,10 +118,33 @@ class TestMietvertragsbuilder(unittest.TestCase):
 			get_all.assert_called_once_with(
 				"File",
 				filters={"file_url": "/private/files/nachtrag.pdf"},
-				fields=["name", "is_private"],
+				fields=["name", "file_url", "is_private"],
 				limit=0,
 			)
 			private_file_doc.check_permission.assert_called_once_with("read")
+
+			# Case-mismatched File record returned by case-insensitive DB collation must not authorize read.
+			mismatched_doc = SimpleNamespace(
+				name="FILE-PRIV-CASE",
+				file_url="/private/files/Nachtrag.pdf",
+				is_private=1,
+				check_permission=Mock(),
+			)
+			with (
+				patch.object(mietvertragsbuilder.frappe, "get_site_path", side_effect=fake_get_site_path),
+				patch.object(
+					mietvertragsbuilder.frappe,
+					"get_all",
+					return_value=[{"name": "FILE-PRIV-CASE", "file_url": "/private/files/Nachtrag.pdf", "is_private": 1}],
+				),
+				patch.object(
+					mietvertragsbuilder.frappe,
+					"get_doc",
+					return_value=mismatched_doc,
+				),
+			):
+				self.assertIsNone(mietvertragsbuilder._resolve_attachment("/private/files/nachtrag.pdf"))
+			mismatched_doc.check_permission.assert_not_called()
 
 	def test_resolve_attachment_path_propagates_file_read_permission_error(self) -> None:
 		private_doc = SimpleNamespace(

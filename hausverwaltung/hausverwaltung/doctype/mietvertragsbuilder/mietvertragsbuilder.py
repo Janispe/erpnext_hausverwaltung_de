@@ -44,7 +44,7 @@ def _resolve_file_url_path(file_url: str | None, *, is_private: int = 0) -> str 
 
 
 def _authorize_file_url(file_url: str) -> tuple[str, bool] | None:
-	"""Normalize a Frappe file_url and require an authorized File record for private paths."""
+	"""Normalize a Frappe file_url and require an exact authorized File record for private paths."""
 	canonical_url = "/" + posixpath.normpath(file_url).lstrip("/")
 	if not canonical_url.startswith(("/files/", "/private/files/")):
 		return None
@@ -52,24 +52,30 @@ def _authorize_file_url(file_url: str) -> tuple[str, bool] | None:
 	file_rows = frappe.get_all(
 		"File",
 		filters={"file_url": canonical_url},
-		fields=["name", "is_private"],
+		fields=["name", "file_url", "is_private"],
 		limit=0,
 	)
+	exact_rows = [row for row in file_rows if (row.get("file_url") or "").strip() == canonical_url]
 	is_private_url = canonical_url.startswith("/private/files/")
-	if not file_rows:
-		# Fail closed: private bytes are never read directly from disk without a File record.
+	if not exact_rows:
+		# Fail closed: private bytes are never read directly from disk without an exact File record.
 		return None if is_private_url else (canonical_url, False)
 
 	last_perm_error: Exception | None = None
-	for row in file_rows:
+	for row in exact_rows:
 		file_doc = frappe.get_doc("File", row["name"])
+		stored_url = (getattr(file_doc, "file_url", None) or "").strip()
+		if stored_url != canonical_url:
+			continue
 		try:
 			file_doc.check_permission("read")
 		except frappe.PermissionError as exc:
 			last_perm_error = exc
 			continue
-		is_private = bool(int(getattr(file_doc, "is_private", 0) or 0)) or is_private_url
-		return canonical_url, is_private
+		is_private = bool(int(getattr(file_doc, "is_private", 0) or 0)) or stored_url.startswith(
+			"/private/files/"
+		)
+		return stored_url, is_private
 
 	if last_perm_error is not None:
 		raise last_perm_error
