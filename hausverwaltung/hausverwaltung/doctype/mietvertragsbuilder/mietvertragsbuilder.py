@@ -20,9 +20,9 @@ def _render_html_to_pdf_bytes(html: str) -> bytes:
 	return render_pdf(html)
 
 
-def _resolve_attachment_path(link_url: str | None) -> str | None:
-	"""Resolve a Frappe file URL safely inside the site's public/private directories."""
-	clean = (link_url or "").strip()
+def _resolve_file_url_path(file_url: str | None, *, is_private: int = 0) -> str | None:
+	"""Resolve a Frappe file_url safely inside the site's public/private files directory."""
+	clean = (file_url or "").strip()
 	if not clean:
 		return None
 
@@ -30,16 +30,36 @@ def _resolve_attachment_path(link_url: str | None) -> str | None:
 		base_dir = os.path.realpath(frappe.get_site_path("private", "files"))
 		rel_path = clean[len("/private/files/") :]
 	elif clean.startswith("/files/"):
-		base_dir = os.path.realpath(frappe.get_site_path("public", "files"))
+		subroot = "private" if is_private else "public"
+		base_dir = os.path.realpath(frappe.get_site_path(subroot, "files"))
 		rel_path = clean[len("/files/") :]
 	else:
-		base_dir = os.path.realpath(frappe.get_site_path("public"))
-		rel_path = clean.lstrip("/")
+		return None
 
 	candidate = os.path.realpath(os.path.join(base_dir, rel_path))
 	if candidate != base_dir and not candidate.startswith(base_dir + os.sep):
 		return None
 	return candidate if os.path.isfile(candidate) else None
+
+
+def _resolve_attachment_path(link_value: str | None) -> str | None:
+	"""Resolve a TextBaustein.link_auty value (File docname or Frappe file_url) to a disk path."""
+	clean = (link_value or "").strip()
+	if not clean:
+		return None
+
+	if clean.startswith(("/files/", "/private/files/")):
+		return _resolve_file_url_path(clean)
+
+	if not frappe.db.exists("File", clean):
+		return None
+
+	file_doc = frappe.get_doc("File", clean)
+	file_doc.check_permission("read")
+	return _resolve_file_url_path(
+		getattr(file_doc, "file_url", None),
+		is_private=int(getattr(file_doc, "is_private", 0) or 0),
+	)
 
 
 def _append_pdf_bytes(writer: PdfWriter, pdf_bytes: bytes) -> None:

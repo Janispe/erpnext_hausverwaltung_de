@@ -20,25 +20,87 @@ def _blank_pdf_bytes() -> bytes:
 
 
 class TestMietvertragsbuilder(unittest.TestCase):
-	def test_resolve_attachment_path_handles_public_files_and_blocks_traversal(self) -> None:
+	def test_resolve_attachment_path_resolves_file_docname_and_blocks_traversal(self) -> None:
 		with TemporaryDirectory() as tmpdir:
 			site = Path(tmpdir)
 			public_files = site / "public" / "files"
+			private_files = site / "private" / "files"
 			public_files.mkdir(parents=True)
-			attachment = public_files / "hausordnung.pdf"
-			attachment.write_bytes(_blank_pdf_bytes())
+			private_files.mkdir(parents=True)
+
+			public_attachment = public_files / "hausordnung.pdf"
+			public_attachment.write_bytes(_blank_pdf_bytes())
+			private_attachment = private_files / "nachtrag.pdf"
+			private_attachment.write_bytes(_blank_pdf_bytes())
+
+			# Guard against treating File docnames as relative paths on disk
+			(site / "public" / "FILE-83F21A").write_bytes(_blank_pdf_bytes())
+
+			public_file_doc = SimpleNamespace(
+				name="FILE-83F21A",
+				file_url="/files/hausordnung.pdf",
+				is_private=0,
+				check_permission=Mock(),
+			)
+			private_file_doc = SimpleNamespace(
+				name="FILE-PRIV-01",
+				file_url="/private/files/nachtrag.pdf",
+				is_private=1,
+				check_permission=Mock(),
+			)
+			file_docs = {
+				"FILE-83F21A": public_file_doc,
+				"FILE-PRIV-01": private_file_doc,
+			}
 
 			def fake_get_site_path(*parts):
 				return str(site.joinpath(*parts))
 
-			with patch.object(mietvertragsbuilder.frappe, "get_site_path", side_effect=fake_get_site_path):
+			with (
+				patch.object(mietvertragsbuilder.frappe, "get_site_path", side_effect=fake_get_site_path),
+				patch.object(
+					mietvertragsbuilder.frappe.db,
+					"exists",
+					side_effect=lambda doctype, name: doctype == "File" and name in file_docs,
+				),
+				patch.object(
+					mietvertragsbuilder.frappe,
+					"get_doc",
+					side_effect=lambda doctype, name: file_docs[name],
+				),
+			):
+				self.assertEqual(
+					Path(mietvertragsbuilder._resolve_attachment_path("FILE-83F21A")),
+					public_attachment.resolve(),
+				)
+				public_file_doc.check_permission.assert_called_once_with("read")
+				self.assertEqual(
+					Path(mietvertragsbuilder._resolve_attachment_path("FILE-PRIV-01")),
+					private_attachment.resolve(),
+				)
+				private_file_doc.check_permission.assert_called_once_with("read")
 				self.assertEqual(
 					Path(mietvertragsbuilder._resolve_attachment_path("/files/hausordnung.pdf")),
-					attachment.resolve(),
+					public_attachment.resolve(),
 				)
+				self.assertIsNone(mietvertragsbuilder._resolve_attachment_path("FILE-MISSING"))
 				self.assertIsNone(mietvertragsbuilder._resolve_attachment_path("/files/../../etc/passwd"))
 
-	def test_generiere_mietvertrag_pdf_checks_write_perm_and_merges_attachments(self) -> None:
+	def test_resolve_attachment_path_propagates_file_read_permission_error(self) -> None:
+		private_doc = SimpleNamespace(
+			name="FILE-DENIED",
+			file_url="/private/files/secret.pdf",
+			is_private=1,
+			check_permission=Mock(side_effect=frappe.PermissionError),
+		)
+		with (
+			patch.object(mietvertragsbuilder.frappe.db, "exists", return_value="FILE-DENIED"),
+			patch.object(mietvertragsbuilder.frappe, "get_doc", return_value=private_doc),
+		):
+			with self.assertRaises(frappe.PermissionError):
+				mietvertragsbuilder._resolve_attachment_path("FILE-DENIED")
+
+	def test_generiere_mietvertrag_pdf_checks_write_perm_and_merges_file_link_attachments(self) -> None:
 		with TemporaryDirectory() as tmpdir:
 			site = Path(tmpdir)
 			public_files = site / "public" / "files"
@@ -55,7 +117,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 					sichtbar_wenn="",
 					name1="Mietbeginn & Ende",
 					text_html="<p>Text</p>",
-					link_auty="/files/anlage.pdf",
+					link_auty="FILE-ANLAGE-9F8E",
 				),
 				SimpleNamespace(
 					sichtbar_wenn="False",
@@ -67,15 +129,31 @@ class TestMietvertragsbuilder(unittest.TestCase):
 			doc.as_dict = lambda: {"name": "MVB-0001"}
 			doc.check_permission = Mock()
 
+			attachment_file_doc = SimpleNamespace(
+				name="FILE-ANLAGE-9F8E",
+				file_url="/files/anlage.pdf",
+				is_private=0,
+				check_permission=Mock(),
+			)
 			inserted = SimpleNamespace(file_url="/files/MVB-0001_vertrag.pdf")
-			file_doc = SimpleNamespace(insert=Mock(return_value=inserted))
+			output_file_doc = SimpleNamespace(insert=Mock(return_value=inserted))
 			sample_pdf = _blank_pdf_bytes()
+
+			def fake_get_doc(arg1, arg2=None):
+				if arg1 == "File" and arg2 == "FILE-ANLAGE-9F8E":
+					return attachment_file_doc
+				return output_file_doc
 
 			with (
 				patch.object(
 					mietvertragsbuilder.frappe,
 					"get_site_path",
 					side_effect=lambda *parts: str(site.joinpath(*parts)),
+				),
+				patch.object(
+					mietvertragsbuilder.frappe.db,
+					"exists",
+					side_effect=lambda doctype, name: doctype == "File" and name == "FILE-ANLAGE-9F8E",
 				),
 				patch.object(
 					mietvertragsbuilder,
@@ -85,15 +163,16 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				patch.object(
 					mietvertragsbuilder.frappe,
 					"get_doc",
-					return_value=file_doc,
+					side_effect=fake_get_doc,
 				) as get_doc,
 			):
 				url = doc.generiere_mietvertrag_pdf()
 
 			doc.check_permission.assert_called_once_with("write")
+			attachment_file_doc.check_permission.assert_called_once_with("read")
 			self.assertEqual(url, "/files/MVB-0001_vertrag.pdf")
 			self.assertEqual(render_mock.call_count, 2)
-			payload = get_doc.call_args.args[0]
+			payload = get_doc.call_args_list[-1].args[0]
 			self.assertEqual(payload["file_name"], "MVB-0001_vertrag.pdf")
 			self.assertEqual(len(PdfReader(BytesIO(payload["content"])).pages), 3)
 
