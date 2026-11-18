@@ -76,7 +76,7 @@ class TestHausverwaltungProblem(TestCase):
 			{"detected": 2, "created": 1, "updated": 1, "reopened": 1, "resolved": 1},
 		)
 
-	def test_sync_detected_problems_retries_query_deadlock_with_fresh_transaction(self) -> None:
+	def test_sync_detected_problems_preserves_caller_transaction_boundaries(self) -> None:
 		from contextlib import nullcontext
 		from unittest.mock import MagicMock
 
@@ -84,8 +84,6 @@ class TestHausverwaltungProblem(TestCase):
 
 		cache = MagicMock()
 		cache.lock.return_value = nullcontext()
-		key = _problem_key("Mail-Archiv", "folder:1")
-		locked_rows = [{"name": "HVP-1", "problem_schluessel": key, "status": "Offen"}]
 		flags = frappe._dict(in_test=False)
 
 		with (
@@ -93,22 +91,16 @@ class TestHausverwaltungProblem(TestCase):
 			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.flags", flags),
 			patch(
 				"hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.sql",
-				side_effect=[frappe.QueryDeadlockError("1020"), locked_rows],
+				side_effect=frappe.QueryDeadlockError("1020"),
 			),
 			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.rollback") as rollback,
 			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.commit") as commit,
-			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.frappe.db.set_value") as set_value,
-			patch("hausverwaltung.hausverwaltung.doctype.hausverwaltung_problem.hausverwaltung_problem.time.sleep"),
 		):
-			summary = sync_detected_problems(
-				"Mail-Archiv",
-				[{"key": "folder:1", "title": "Ordner fehlt"}],
-			)
+			with self.assertRaises(frappe.QueryDeadlockError):
+				sync_detected_problems(
+					"Mail-Archiv",
+					[{"key": "folder:1", "title": "Ordner fehlt"}],
+				)
 
-		rollback.assert_called_once_with()
-		commit.assert_called_once_with()
-		set_value.assert_called_once()
-		self.assertEqual(
-			summary,
-			{"detected": 1, "created": 0, "updated": 1, "reopened": 0, "resolved": 0},
-		)
+		rollback.assert_not_called()
+		commit.assert_not_called()

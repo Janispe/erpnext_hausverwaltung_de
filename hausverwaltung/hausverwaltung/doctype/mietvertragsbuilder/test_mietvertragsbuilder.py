@@ -65,6 +65,11 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				),
 				patch.object(
 					mietvertragsbuilder.frappe,
+					"get_all",
+					return_value=[],
+				),
+				patch.object(
+					mietvertragsbuilder.frappe,
 					"get_doc",
 					side_effect=lambda doctype, name: file_docs[name],
 				),
@@ -174,7 +179,75 @@ class TestMietvertragsbuilder(unittest.TestCase):
 			self.assertEqual(render_mock.call_count, 2)
 			payload = get_doc.call_args_list[-1].args[0]
 			self.assertEqual(payload["file_name"], "MVB-0001_vertrag.pdf")
+			self.assertEqual(payload["is_private"], 0)
 			self.assertEqual(len(PdfReader(BytesIO(payload["content"])).pages), 3)
+
+	def test_generiere_mietvertrag_pdf_marks_output_private_when_private_annex_included(self) -> None:
+		with TemporaryDirectory() as tmpdir:
+			site = Path(tmpdir)
+			private_files = site / "private" / "files"
+			private_files.mkdir(parents=True)
+			attachment = private_files / "geheim.pdf"
+			attachment.write_bytes(_blank_pdf_bytes())
+
+			doc = mietvertragsbuilder.Mietvertragsbuilder.__new__(
+				mietvertragsbuilder.Mietvertragsbuilder
+			)
+			doc.name = "MVB-0002"
+			doc.textbausteine = [
+				SimpleNamespace(
+					sichtbar_wenn="",
+					name1="Geheimer Anhang",
+					text_html="<p>Text</p>",
+					link_auty="FILE-PRIV-42",
+				),
+			]
+			doc.as_dict = lambda: {"name": "MVB-0002"}
+			doc.check_permission = Mock()
+
+			private_file_doc = SimpleNamespace(
+				name="FILE-PRIV-42",
+				file_url="/private/files/geheim.pdf",
+				is_private=1,
+				check_permission=Mock(),
+			)
+			inserted = SimpleNamespace(file_url="/private/files/MVB-0002_vertrag.pdf")
+			output_file_doc = SimpleNamespace(insert=Mock(return_value=inserted))
+			sample_pdf = _blank_pdf_bytes()
+
+			def fake_get_doc(arg1, arg2=None):
+				if arg1 == "File" and arg2 == "FILE-PRIV-42":
+					return private_file_doc
+				return output_file_doc
+
+			with (
+				patch.object(
+					mietvertragsbuilder.frappe,
+					"get_site_path",
+					side_effect=lambda *parts: str(site.joinpath(*parts)),
+				),
+				patch.object(
+					mietvertragsbuilder.frappe.db,
+					"exists",
+					side_effect=lambda doctype, name: doctype == "File" and name == "FILE-PRIV-42",
+				),
+				patch.object(
+					mietvertragsbuilder,
+					"_render_html_to_pdf_bytes",
+					return_value=sample_pdf,
+				),
+				patch.object(
+					mietvertragsbuilder.frappe,
+					"get_doc",
+					side_effect=fake_get_doc,
+				) as get_doc,
+			):
+				url = doc.generiere_mietvertrag_pdf()
+
+			private_file_doc.check_permission.assert_called_once_with("read")
+			self.assertEqual(url, "/private/files/MVB-0002_vertrag.pdf")
+			payload = get_doc.call_args_list[-1].args[0]
+			self.assertEqual(payload["is_private"], 1)
 
 	def test_generiere_mietvertrag_pdf_propagates_permission_error(self) -> None:
 		doc = mietvertragsbuilder.Mietvertragsbuilder.__new__(mietvertragsbuilder.Mietvertragsbuilder)

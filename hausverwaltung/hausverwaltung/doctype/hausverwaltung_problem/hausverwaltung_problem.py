@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextlib import nullcontext
 import hashlib
 import json
-import time
 from typing import Any
 
 import frappe
@@ -165,25 +164,8 @@ def sync_detected_problems(source: str, findings: list[dict[str, Any]]) -> dict[
 		raise ValueError("Eine Problemquelle ist erforderlich.")
 
 	source_name = source[:140]
-	max_attempts = 4
-	for attempt in range(max_attempts):
-		try:
-			with _sync_source_lock(source_name):
-				summary = _sync_detected_problems_locked(source, source_name, findings)
-				if not getattr(frappe.flags, "in_test", False):
-					commit_fn = getattr(frappe.db, "commit", None)
-					if callable(commit_fn):
-						commit_fn()
-				return summary
-		except frappe.QueryDeadlockError:
-			if getattr(frappe.flags, "in_test", False) or attempt + 1 >= max_attempts:
-				raise
-			rollback_fn = getattr(frappe.db, "rollback", None)
-			if callable(rollback_fn):
-				rollback_fn()
-			time.sleep(0.05 * (attempt + 1))
-
-	raise RuntimeError("Problem-Synchronisierung fehlgeschlagen.")
+	with _sync_source_lock(source_name):
+		return _sync_detected_problems_locked(source, source_name, findings)
 
 
 @frappe.whitelist()
