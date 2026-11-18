@@ -169,15 +169,19 @@ class Mietvertragsbuilder(Document):
 		output = BytesIO()
 		writer.write(output)
 
-		file_doc = frappe.get_doc(
-			{
-				"doctype": "File",
-				"file_name": f"{self.name}_vertrag.pdf",
-				"attached_to_doctype": "Mietvertragsbuilder",
-				"attached_to_name": self.name,
-				"content": output.getvalue(),
-				"is_private": 1 if has_private else 0,
-			}
-		).insert()
+		is_private_output = 1 if has_private else 0
+		file_payload = {
+			"doctype": "File",
+			"file_name": f"{self.name}_vertrag.pdf",
+			"content": output.getvalue(),
+			"is_private": is_private_output,
+		}
+		if not is_private_output:
+			# Do not attach private-annex exports to the builder doc, otherwise any
+			# user with read access to Mietvertragsbuilder could download them.
+			file_payload["attached_to_doctype"] = "Mietvertragsbuilder"
+			file_payload["attached_to_name"] = self.name
+
+		file_doc = frappe.get_doc(file_payload).insert()
 
 		return file_doc.file_url

@@ -806,16 +806,10 @@ class TestMietvertragDatabaseIntegration(unittest.TestCase):
 		finally:
 			frappe.db.rollback(save_point=savepoint)
 
-	def test_update_statuses_for_list_requires_role_and_write_permission(self):
-		with patch.object(frappe, "only_for", side_effect=frappe.PermissionError) as only_for:
-			with self.assertRaises(frappe.PermissionError):
-				mietvertrag.update_statuses_for_list()
-		only_for.assert_called_once_with(("System Manager", "Hausverwalter"))
-
-		with (
-			patch.object(frappe, "only_for"),
-			patch.object(frappe, "has_permission", side_effect=frappe.PermissionError) as has_perm,
-		):
+	def test_update_statuses_for_list_requires_write_permission(self):
+		with patch.object(
+			frappe, "has_permission", side_effect=frappe.PermissionError
+		) as has_perm:
 			with self.assertRaises(frappe.PermissionError):
 				mietvertrag.update_statuses_for_list()
 		has_perm.assert_called_once_with("Mietvertrag", "write", throw=True)
@@ -832,7 +826,6 @@ class TestMietvertragDatabaseIntegration(unittest.TestCase):
 			return doc == "MV-1"
 
 		with (
-			patch.object(frappe, "only_for"),
 			patch.object(frappe, "has_permission", side_effect=has_perm),
 			patch("frappe.db.has_column", return_value=True),
 			patch("frappe.get_list", return_value=rows),

@@ -2,6 +2,9 @@ frappe.listview_settings["Mietvertrag"] = {
 	onload(listview) {
 		add_ausgezogen_zeitraum_button(listview);
 
+		if (!frappe.model.can_write("Mietvertrag")) {
+			return;
+		}
 		if (listview._hv_status_checked) {
 			return;
 		}

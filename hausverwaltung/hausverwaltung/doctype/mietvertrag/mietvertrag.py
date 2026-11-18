@@ -901,7 +901,6 @@ def reconcile_statuses_scheduled() -> dict:
 
 @frappe.whitelist()
 def update_statuses_for_list() -> dict:
-	frappe.only_for(("System Manager", "Hausverwalter"))
 	frappe.has_permission("Mietvertrag", "write", throw=True)
 	has_immobilie_column = frappe.db.has_column("Mietvertrag", "immobilie")
 	fields = ["name", "wohnung", "von", "bis", "status", "docstatus"]

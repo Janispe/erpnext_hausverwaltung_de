@@ -280,6 +280,8 @@ class TestMietvertragsbuilder(unittest.TestCase):
 			self.assertEqual(url, "/private/files/MVB-0002_vertrag.pdf")
 			payload = get_doc.call_args_list[-1].args[0]
 			self.assertEqual(payload["is_private"], 1)
+			self.assertNotIn("attached_to_doctype", payload)
+			self.assertNotIn("attached_to_name", payload)
 
 	def test_generiere_mietvertrag_pdf_propagates_permission_error(self) -> None:
 		doc = mietvertragsbuilder.Mietvertragsbuilder.__new__(mietvertragsbuilder.Mietvertragsbuilder)
@@ -287,3 +289,71 @@ class TestMietvertragsbuilder(unittest.TestCase):
 		doc.check_permission = Mock(side_effect=frappe.PermissionError)
 		with self.assertRaises(frappe.PermissionError):
 			doc.generiere_mietvertrag_pdf()
+
+	def test_second_builder_cannot_read_private_generated_pdf_with_private_annex(self) -> None:
+		suffix = frappe.generate_hash(length=8)
+		savepoint = f"mvb_privacy_{suffix}"
+		original_user = frappe.session.user
+		frappe.db.savepoint(savepoint)
+		created_files: list[str] = []
+		try:
+			frappe.set_user("Administrator")
+			user_a = frappe.get_doc({
+				"doctype": "User",
+				"email": f"mvb-a-{suffix}@example.invalid",
+				"first_name": "Builder A",
+				"enabled": 1,
+				"send_welcome_email": 0,
+				"roles": [{"role": "System Manager"}],
+			}).insert(ignore_permissions=True)
+			user_b = frappe.get_doc({
+				"doctype": "User",
+				"email": f"mvb-b-{suffix}@example.invalid",
+				"first_name": "Builder B",
+				"enabled": 1,
+				"send_welcome_email": 0,
+				"roles": [{"role": "System Manager"}],
+			}).insert(ignore_permissions=True)
+
+			frappe.set_user(user_a.name)
+			private_annex = frappe.get_doc({
+				"doctype": "File",
+				"file_name": f"annex_{suffix}.pdf",
+				"content": _blank_pdf_bytes(),
+				"is_private": 1,
+			}).insert(ignore_permissions=True)
+			created_files.append(private_annex.name)
+
+			builder = frappe.get_doc({
+				"doctype": "Mietvertragsbuilder",
+				"textbausteine": [
+					{
+						"name1": "Privater Anhang",
+						"text_html": "<p>Text</p>",
+						"link_auty": private_annex.name,
+					}
+				],
+			}).insert(ignore_permissions=True)
+
+			with patch.object(
+				mietvertragsbuilder, "_render_html_to_pdf_bytes", return_value=_blank_pdf_bytes()
+			):
+				url = builder.generiere_mietvertrag_pdf()
+
+			generated_file = frappe.get_doc("File", {"file_url": url})
+			created_files.append(generated_file.name)
+			self.assertEqual(generated_file.is_private, 1)
+			self.assertFalse(generated_file.attached_to_name)
+			self.assertTrue(generated_file.is_downloadable())
+
+			frappe.set_user(user_b.name)
+			self.assertTrue(frappe.has_permission("Mietvertragsbuilder", "read", doc=builder))
+			self.assertFalse(frappe.has_permission("File", "read", doc=private_annex))
+			self.assertFalse(generated_file.is_downloadable())
+		finally:
+			frappe.set_user("Administrator")
+			for fname in created_files:
+				if frappe.db.exists("File", fname):
+					frappe.delete_doc("File", fname, ignore_permissions=True, force=True)
+			frappe.db.rollback(save_point=savepoint)
+			frappe.set_user(original_user)
