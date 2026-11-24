@@ -218,13 +218,29 @@ def _has_zukuenftige_staffeln(
 	return False
 
 
+def _max_monate_ab(start: date) -> int:
+	return (date.max.year - start.year) * 12 + date.max.month - start.month
+
+
+def _sperrfrist_monate(value) -> int:
+	if value is None or value == "":
+		return 12
+	try:
+		monate = int(str(value))
+	except ValueError:
+		monate = -1
+	if not 0 <= monate <= _max_monate_ab(date.min):
+		frappe.throw(_("Bitte eine gültige, nicht negative ganze Monatszahl für die Sperrfrist eingeben."))
+	return monate
+
+
 def execute(filters: dict | None = None):
 	filters = filters or {}
 
 	stichtag = getdate(filters.get("stichtag") or frappe.utils.today())
 	immobilie = (filters.get("immobilie") or "").strip()
 	nur_kandidaten = int(filters.get("nur_kandidaten") or 0)
-	sperrfrist_monate = int(filters.get("sperrfrist_monate") or 12)
+	sperrfrist_monate = _sperrfrist_monate(filters.get("sperrfrist_monate"))
 	kappungsgrenze_pct = float(filters.get("kappungsgrenze_pct") or 15.0)
 	# Desk omits unchecked Check filters. Its default is set in the report JS.
 	nur_aktive = int(filters.get("nur_aktive_vertraege") or 0)
@@ -360,6 +376,8 @@ def execute(filters: dict | None = None):
 			# wird üblicherweise eh über Sperrfrist greifen).
 			kappung_headroom_pct = round(kappungsgrenze_pct, 1)
 		vertrag_bis = getdate(mv["vertrag_bis"]) if mv.get("vertrag_bis") else None
+		if letzte_erh and sperrfrist_monate > _max_monate_ab(letzte_erh):
+			frappe.throw(_("Die gewählte Sperrfrist endet außerhalb des darstellbaren Datumsbereichs."))
 		ausschlussgrund = _ausschlussgrund(
 			hat_zukuenftige_staffeln=hat_zukuenftige_staffeln,
 			stichtag=stichtag,
@@ -442,7 +460,7 @@ def _ausschlussgrund(
 	if hat_zukuenftige_staffeln:
 		return _("Staffelmiete — keine Erhöhung möglich")
 	if sperrfrist_ende and stichtag < sperrfrist_ende:
-		return _("Sperrfrist (Erhöhung ab {0})").format(formatdate(sperrfrist_ende))
+		return _("Sperrfrist endet am {0}").format(formatdate(sperrfrist_ende))
 	if kappung_headroom_pct <= 0.05:
 		return _("Kappungsgrenze ausgeschöpft")
 	return None

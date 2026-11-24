@@ -17,6 +17,7 @@ class TestMieterhoehungsKandidaten(TestCase):
 			patch.object(report, "_", side_effect=translate or (lambda text: text)),
 		):
 			report_frappe.db.sql.side_effect = [contracts, staffeln]
+			report_frappe.throw.side_effect = frappe.throw
 			return report.execute({"stichtag": stichtag, **filters})[1]
 
 	def test_leap_day_uses_last_valid_day_three_years_ago(self):
@@ -28,6 +29,18 @@ class TestMieterhoehungsKandidaten(TestCase):
 		rates = [("2021-01-01", 500), ("2023-04-01", 520)]
 		self.assertEqual(self.rows("2024-03-31", *rates, nur_kandidaten=1), [])
 		self.assertEqual(len(self.rows("2024-04-01", *rates, nur_kandidaten=1)), 1)
+
+	def test_waiting_status_names_the_filter_deadline(self):
+		rates = [("2021-01-01", 500), ("2023-04-01", 520)]
+		rows = self.rows("2024-03-31", *rates)
+		self.assertEqual(rows[0]["status"], f"Sperrfrist endet am {frappe.utils.formatdate('2024-04-01')}")
+
+	def test_out_of_range_or_invalid_wait_is_reported_as_a_filter_error(self):
+		rates = [("2021-01-01", 500), ("2023-04-01", 520)]
+		for months in (120000, 100000, -1, "invalid", "1.5"):
+			with self.subTest(months=months), self.assertRaisesRegex(frappe.ValidationError, "Sperrfrist"):
+				self.rows("2024-03-31", *rates, sperrfrist_monate=months)
+		self.assertEqual(self.rows("2024-03-31", *rates, sperrfrist_monate=1200, nur_kandidaten=1), [])
 
 	def test_one_cent_increase_starts_waiting_period(self):
 		rows = self.rows("2024-06-01", ("2020-01-01", 500), ("2024-05-01", 500.01))
