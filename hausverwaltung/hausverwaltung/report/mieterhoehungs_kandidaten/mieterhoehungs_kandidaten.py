@@ -19,7 +19,7 @@ from typing import Any
 
 import frappe
 from frappe import _
-from frappe.utils import getdate
+from frappe.utils import add_months, add_years, formatdate, getdate
 
 from hausverwaltung.hausverwaltung.utils.report_helpers import enrich_link_titles
 
@@ -187,7 +187,7 @@ def _find_letzte_erhoehung(
 			cur_miete = float(row.get("miete") or 0.0)
 		except (TypeError, ValueError):
 			cur_miete = 0.0
-		if prev_miete is not None and cur_miete > prev_miete + 0.01:
+		if prev_miete is not None and cur_miete > prev_miete:
 			letzte = row_von
 		prev_miete = cur_miete
 	return letzte
@@ -213,7 +213,7 @@ def _has_zukuenftige_staffeln(
 				zukunft_miete = float(row.get("miete") or 0.0)
 			except (TypeError, ValueError):
 				zukunft_miete = 0.0
-			if zukunft_miete > current + 0.01:
+			if zukunft_miete > current:
 				return True
 	return False
 
@@ -224,12 +224,13 @@ def execute(filters: dict | None = None):
 	stichtag = getdate(filters.get("stichtag") or frappe.utils.today())
 	immobilie = (filters.get("immobilie") or "").strip()
 	nur_kandidaten = int(filters.get("nur_kandidaten") or 0)
-	sperrfrist_monate = float(filters.get("sperrfrist_monate") or 12)
+	sperrfrist_monate = int(filters.get("sperrfrist_monate") or 12)
 	kappungsgrenze_pct = float(filters.get("kappungsgrenze_pct") or 15.0)
-	nur_aktive = int(filters.get("nur_aktive_vertraege") or 1)
+	# Desk omits unchecked Check filters. Its default is set in the report JS.
+	nur_aktive = int(filters.get("nur_aktive_vertraege") or 0)
 
 	# 1) Mietverträge + Stamm-Daten + Wohnungszustand + Customer-Name in einem Lookup
-	mv_where = ["1=1"]
+	mv_where = ["mv.docstatus < 2"]
 	params: dict[str, Any] = {"stichtag": stichtag}
 	if immobilie:
 		mv_where.append("w.immobilie = %(immobilie)s")
@@ -252,18 +253,18 @@ def execute(filters: dict | None = None):
 			c.customer_name        AS kunde_anzeige,
 			(
 				SELECT wz.größe FROM `tabWohnungszustand` wz
-				WHERE wz.wohnung = mv.wohnung AND wz.ab <= %(stichtag)s
-				ORDER BY wz.ab DESC LIMIT 1
+				WHERE wz.wohnung = mv.wohnung AND wz.docstatus < 2 AND wz.ab <= %(stichtag)s
+				ORDER BY wz.ab DESC, wz.name DESC LIMIT 1
 			) AS groesse_qm,
 			(
 				SELECT wz.mietspiegelkategorie FROM `tabWohnungszustand` wz
-				WHERE wz.wohnung = mv.wohnung AND wz.ab <= %(stichtag)s
-				ORDER BY wz.ab DESC LIMIT 1
+				WHERE wz.wohnung = mv.wohnung AND wz.docstatus < 2 AND wz.ab <= %(stichtag)s
+				ORDER BY wz.ab DESC, wz.name DESC LIMIT 1
 			) AS mietspiegel_kategorie,
 			(
 				SELECT wz.merkmalpunkte FROM `tabWohnungszustand` wz
-				WHERE wz.wohnung = mv.wohnung AND wz.ab <= %(stichtag)s
-				ORDER BY wz.ab DESC LIMIT 1
+				WHERE wz.wohnung = mv.wohnung AND wz.docstatus < 2 AND wz.ab <= %(stichtag)s
+				ORDER BY wz.ab DESC, wz.name DESC LIMIT 1
 			) AS merkmalpunkte
 		FROM `tabMietvertrag` mv
 		JOIN `tabWohnung`     w ON w.name  = mv.wohnung
@@ -297,7 +298,7 @@ def execute(filters: dict | None = None):
 		staffeln_by_mv.setdefault(s["parent"], []).append(s)
 
 	# 3) Pro Mietvertrag Kennzahlen + Status berechnen
-	stichtag_minus_3j = stichtag.replace(year=stichtag.year - 3) if stichtag.year > 3 else stichtag
+	stichtag_minus_3j = add_years(stichtag, -3) if stichtag.year > 3 else stichtag
 	results: list[dict[str, Any]] = []
 
 	for mv in mv_rows:
@@ -358,15 +359,18 @@ def execute(filters: dict | None = None):
 			# Kappung als Headroom anzeigen (Vertrag zu jung für Vergleich
 			# wird üblicherweise eh über Sperrfrist greifen).
 			kappung_headroom_pct = round(kappungsgrenze_pct, 1)
-		status = _build_status(
+		vertrag_bis = getdate(mv["vertrag_bis"]) if mv.get("vertrag_bis") else None
+		ausschlussgrund = _ausschlussgrund(
 			hat_zukuenftige_staffeln=hat_zukuenftige_staffeln,
-			monate_seit_erh=monate_seit_erh,
-			sperrfrist_monate=sperrfrist_monate,
+			stichtag=stichtag,
+			vertrag_von=vertrag_von,
+			vertrag_bis=vertrag_bis,
+			sperrfrist_ende=add_months(letzte_erh, sperrfrist_monate) if letzte_erh else None,
 			kappung_headroom_pct=kappung_headroom_pct,
 		)
 
 		# Nur-Kandidaten-Filter
-		if nur_kandidaten and not status.startswith("Erhöhung möglich"):
+		if nur_kandidaten and ausschlussgrund:
 			continue
 
 		# Vertragsdauer
@@ -401,7 +405,8 @@ def execute(filters: dict | None = None):
 				"mietspiegel_kategorie": mv.get("mietspiegel_kategorie"),
 				"merkmalpunkte": mv.get("merkmalpunkte"),
 				"vertragsdauer_monate": vertragsdauer_monate,
-				"status": status,
+				"status": ausschlussgrund
+				or _("Erhöhung möglich (+{0:.1f}% auf aktuelle Miete)").format(kappung_headroom_pct),
 			}
 		)
 
@@ -422,23 +427,22 @@ def execute(filters: dict | None = None):
 	return columns, results
 
 
-def _build_status(
+def _ausschlussgrund(
 	*,
 	hat_zukuenftige_staffeln: bool,
-	monate_seit_erh: float | None,
-	sperrfrist_monate: float,
+	stichtag: date,
+	vertrag_von: date | None,
+	vertrag_bis: date | None,
+	sperrfrist_ende: date | None,
 	kappung_headroom_pct: float,
-) -> str:
-	"""Ampel-Text für den Vertrag — Reihenfolge der Prüfung wichtig.
-
-	Reihenfolge: Staffelmiete → Sperrfrist → Kappung ausgeschöpft →
-	Erhöhung möglich.
-	"""
+) -> str | None:
+	"""Ersten Ausschlussgrund zum Stichtag liefern; None kennzeichnet einen Kandidaten."""
+	if (vertrag_von and vertrag_von > stichtag) or (vertrag_bis and vertrag_bis < stichtag):
+		return _("Mietvertrag am Stichtag nicht aktiv")
 	if hat_zukuenftige_staffeln:
 		return _("Staffelmiete — keine Erhöhung möglich")
-	if monate_seit_erh is not None and monate_seit_erh < sperrfrist_monate:
-		rest = sperrfrist_monate - monate_seit_erh
-		return _("Sperrfrist (noch {0:.1f} Monate)").format(rest)
+	if sperrfrist_ende and stichtag < sperrfrist_ende:
+		return _("Sperrfrist (Erhöhung ab {0})").format(formatdate(sperrfrist_ende))
 	if kappung_headroom_pct <= 0.05:
 		return _("Kappungsgrenze ausgeschöpft")
-	return _("Erhöhung möglich (+{0:.1f}% auf aktuelle Miete)").format(kappung_headroom_pct)
+	return None
