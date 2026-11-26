@@ -28,7 +28,8 @@
   "evidence_attempt",
   "evidence_run_id",
   "codex_run_id",
-  "codex_run_created"
+  "codex_run_created",
+  "checked_empty_pages"
  ],
  "fields": [
   {
@@ -158,6 +159,12 @@
    "fieldname": "codex_run_created",
    "fieldtype": "Data",
    "label": "Paperclip-Lauf erstellt",
+   "read_only": 1
+  },
+  {
+   "fieldname": "checked_empty_pages",
+   "fieldtype": "Long Text",
+   "label": "Geprüfte Seiten ohne Bon",
    "read_only": 1
   }
  ],

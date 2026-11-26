@@ -753,7 +753,9 @@ def codex_complete(empty_pages):
 	):
 		raise ValueError("Die bereits gespeicherten Bons und leeren Seiten decken den Auftrag nicht ab.")
 	status = _completion_status(proposal or upload_doc, results) if results else "Questions"
-	job.db_set(receipt_evidence.clear() | {"status": status, "error_message": ""})
+	job.db_set(receipt_evidence.clear() | {
+		"status": status, "error_message": "", "checked_empty_pages": _json(sorted(set(empty_pages))),
+	})
 	return scope | {"status": status}
 
 

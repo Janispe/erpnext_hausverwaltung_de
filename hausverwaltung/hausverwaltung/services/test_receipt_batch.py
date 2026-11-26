@@ -283,6 +283,7 @@ class TestReceiptBatch(IntegrationTestCase):
 		_, stored = batch.private_attachment(bon, analysis["crop_url"], analysis["crop_digest"])
 		self.assertEqual(stored, attachment)
 		self.assertEqual(frappe.db.count(batch.pilot.PROPOSAL, {"receipt_upload": name}), 2)
+		self.assertEqual(json.loads(frappe.db.get_value(batch.JOB, name, "checked_empty_pages")), list(range(1, 20)))
 
 	def test_pdf_pages_and_overlaps_are_checked(self):
 		name = self.upload(self.fixture(is_pdf=True), is_pdf=True)

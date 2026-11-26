@@ -121,6 +121,7 @@ class TestWohnungsabnahme(IntegrationTestCase):
 		self.assertEqual(frappe.get_hooks("has_permission", app_name="hausverwaltung")["File"], [
 			"hausverwaltung.hausverwaltung.wohnungsschaden.permissions.has_file_permission",
 			f"{abnahme.__name__}.file_permission",
+			"hausverwaltung.hausverwaltung.services.receipt_batch.file_permission",
 		])
 		self.assertIn(f"{abnahme.__name__}.guard_attachment", frappe.get_hooks("doc_events")["File"]["before_validate"])
 		self.assertTrue(has_controller_permissions(photo, "read"))
