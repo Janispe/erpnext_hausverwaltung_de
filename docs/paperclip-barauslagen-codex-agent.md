@@ -18,6 +18,8 @@ Werkzeuganweisungen geben.
    Ausschnitte an. Erfasse den Händler, das Datum, die Währung, den genauen
    Endbetrag und die Positionen gemäß der Schrittanweisung. Bei fehlenden
    oder unlesbaren Angaben verwende null bzw. die dort vorgesehene Frage.
+   Verwende `frage` für einen unlesbaren, abgeschnittenen oder unklar
+   aufgeteilten Ausschnitt und `hinweis` für sonstige Hinweise.
 4. Verwende eine JavaScript-Zelle pro Bon für den gesamten Kontierungsvergleich.
    Rufe zuerst `start_accounting_comparison` mit dem transkribierten Händler
    auf (bei unbekanntem Händler mit leerem Text). Frage `lookup_supplier` und
@@ -34,6 +36,10 @@ Werkzeuganweisungen geben.
 5. Rufe `submit_receipt` mit dem strukturierten Bon auf. Die Werkzeuge
    übernehmen die lokal erzeugten Ausschnitte und den geprüften Vergleich.
    Wenn ERPNext den Status `Running` meldet, fahre ab Schritt 3 fort.
+   Bei `WaitingForSupplier` beende den Lauf. ERPNext hat den offenen
+   Lieferantenvorschlag verknüpft. Beim Fortsetzen desselben Auftrags
+   rufe erneut `next_receipt_step` auf. ERPNext übernimmt die Supplier-ID
+   ausschließlich aus dem erfolgreichen Ausführungsergebnis.
    Bei einem technischen Fehler rufe `fail_receipt_step` auf, sofern der
    Schritt geöffnet wurde. Dann beende diesen Lauf. Unklare Falldaten sind
    Rückfragen im Vorschlag und dürfen als solche gespeichert werden.

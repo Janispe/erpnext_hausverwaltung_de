@@ -116,6 +116,8 @@ die Agent-Konfiguration (Pfade anpassen):
     "command": "/checkout/hausverwaltung/scripts/codex",
     "cwd": "/isolated/worker",
     "model": "gpt-6.2-sol",
+    "dangerouslyBypassApprovalsAndSandbox": false,
+    "extraArgs": ["-c", "sandbox_mode=\"read-only\""],
     "instructionsFilePath": "/checkout/hausverwaltung/docs/paperclip-barauslagen-codex-agent.md",
     "timeoutSec": 2400,
     "env": {
@@ -145,6 +147,32 @@ rendert das Original und schneidet mit Pillow lokal zu. Abgeschlossene
 Vorschläge, geprüfte Quellen und Rückfragen stehen in der Buchungs-Inbox.
 Bei `blocked` den technischen Fehler beheben und in Paperclip dasselbe
 Issue fortsetzen. ERPNext setzt beim ersten ausstehenden Bon fort.
+
+Für den Lieferantenvorschlag auf der isolierten Testsite zusätzlich
+`hv_receipt_supplier_proposals=1` und `hv_proposals_enabled=1` setzen.
+Dem separaten API-Benutzer zusätzlich `HV Proposal Agent` und über die
+Rollenkonfiguration ausschließlich Leserechte auf `Supplier` geben.
+Der Vorschlagsdienst akzeptiert für `Paperclip Bonanalyse` ausschließlich
+serverseitig autorisierte Aufrufe aus dem verifizierten Auftragskontext.
+`submit_receipt` übernimmt den Händlernamen aus der validierten Bonanalyse
+und verwendet das FAC-Vorschlagswerkzeug. Eindeutige Stammdaten haben
+Vorrang. Mehrdeutige Treffer erscheinen als Rückfrage.
+
+Unter **Bon-Uploads** den Lieferantenvorschlag öffnen. Die Sachbearbeitung
+prüft ihn in **Aktionsvorschläge**, gibt ihn frei und führt ihn aus.
+Danach das ursprüngliche Paperclip-Issue fortsetzen. Der Mitarbeiter
+übernimmt das erfolgreiche Ausführungsergebnis in den betroffenen Bon.
+Bis zur Entscheidung blockiert der Auftrag ohne Timer. Nach einem
+Ausführungsfehler zeigt die Inbox den Fehlerstatus. Nach Ablehnung und
+Wiederaufnahme bleibt der betroffene Bon zur Klärung markiert. Die
+Buchungsfreigabe erfolgt anschließend separat in **Buchungs-Inbox**.
+
+Mit **Bon prüfen** kann jeder gespeicherte Bon einzeln geöffnet werden.
+**Hinweise überspringen und manuell prüfen** blendet die Analysehinweise
+nur im Dialog aus. Fehlende Pflichtangaben werden dort ergänzt. Eine offene
+Zuschnittfrage oder ein ausstehender Lieferantenvorschlag sperrt die
+Freigabe des betroffenen Bons. Die übrigen gespeicherten Bons können
+weiter geprüft werden.
 
 Für einen synthetischen Inferenzlauf `CODEX_ROLLOUT_TRACE_ROOT` vorübergehend
 auf ein privates Verzeichnis setzen. Vergleiche die Zell-ID der
