@@ -16,9 +16,12 @@ import frappe
 import requests
 from frappe.utils import add_to_date, cint, get_datetime, now_datetime
 from frappe.utils.file_manager import get_files_path
-from PIL import Image, ImageOps
+from PIL import Image
 
-from hausverwaltung.hausverwaltung.services import invoice_extraction, receipt_evidence, receipt_pilot as pilot
+from hausverwaltung.hausverwaltung.agent_tools import accounting_evidence
+from hausverwaltung.hausverwaltung.services import receipt_evidence, receipt_pilot as pilot
+from hausverwaltung.hausverwaltung.services import receipt_supplier
+from hausverwaltung.receipt_media import render_pages
 
 UPLOAD = "HV Bon Upload"
 JOB = "HV Bon Auftrag"
@@ -60,8 +63,12 @@ def _uid(raw):
 		frappe.throw("Ungültige Auftrags-ID.")
 
 
-def _write_private(parent, content, extension):
-	filename = f"bon-analyse-{uuid.uuid4().hex}.{extension}"
+def _private_filename(extension):
+	return f"bon-analyse-{uuid.uuid4().hex}.{extension}"
+
+
+def _write_private(parent, content, extension, *, filename=None):
+	filename = filename or _private_filename(extension)
 	directory = Path(get_files_path(is_private=1))
 	directory.mkdir(parents=True, exist_ok=True)
 	target = directory / filename
@@ -214,13 +221,8 @@ def _run_scope(token):
 
 
 def _pages(upload_doc):
-	_, content = private_attachment(upload_doc, upload_doc.file_url, upload_doc.receipt_digest)
-	if upload_doc.file_url.endswith(".pdf"):
-		return invoice_extraction._render_pdf_pages_png(content, page_limit=pilot.MAX_PDF_PAGES)
-	with Image.open(io.BytesIO(content)) as original:
-		image = ImageOps.exif_transpose(original).convert("RGB")
-		image.thumbnail((3000, 3000), Image.Resampling.LANCZOS)
-		return [_encode(image, "PNG")]
+	attachment, content = private_attachment(upload_doc, upload_doc.file_url, upload_doc.receipt_digest)
+	return render_pages(content, Path(attachment.file_name).suffix.lstrip("."), pilot.MAX_PDF_PAGES)
 
 
 def private_attachment(parent, url, digest, *, for_update=False):
@@ -363,18 +365,22 @@ def _save_analysis(job, doc, case, proposal, raw, crops, comparison):
 				break
 	data = pilot._normalize_analysis(raw, {}, manual_accounting=True)
 	question = question or pilot._text(raw.get("frage"), 500)
+	hint = pilot._text(raw.get("hinweis"), 500)
+	supplier_proposal = None if question else receipt_supplier.prepare(job, pilot._text(raw.get("haendler")), comparison)
 	crop_bytes, extension = _attachment_bytes(crops)
 	if len(crop_bytes) > MAX_CROP_BYTES:
 		raise ValueError("Bon-Ausschnitt überschreitet die maximale Größe.")
+	filename = _private_filename(extension)
 	index = len(json.loads(job.results or "[]")) + 1
 	if not proposal:
 		proposal = frappe.get_doc({
 			"doctype": pilot.PROPOSAL, "session_id": doc.name, "status": "Processing",
 			"original_filename": f"Bon {index} · {(doc.original_filename or '')[:120]}",
-			"file_url": doc.file_url, "receipt_digest": hashlib.sha256(f"{doc.name}/{index}".encode()).hexdigest(),
+			"file_url": f"/private/files/{filename}",
+			"receipt_digest": hashlib.sha256(f"{doc.name}/{index}".encode()).hexdigest(),
 			"receipt_context": doc.receipt_context, "receipt_upload": doc.name, "receipt_analysis": job.name,
 		}).insert(ignore_permissions=True)
-	attachment = _write_private(proposal, crop_bytes, extension)
+	attachment = _write_private(proposal, crop_bytes, extension, filename=filename)
 	data["analysis"] = {
 		"job": job.name, "previous_job": job.previous_job, "regions": regions, "question": question,
 		"crop_url": attachment.file_url, "crop_digest": hashlib.sha256(crop_bytes).hexdigest(),
@@ -382,6 +388,8 @@ def _save_analysis(job, doc, case, proposal, raw, crops, comparison):
 	}
 	if question:
 		data["warnings"].append(question)
+	if hint and hint != question:
+		data["warnings"].append(hint)
 	proposal.db_set({
 		"status": "Ready", "receipt_analysis": job.name, "file_url": attachment.file_url,
 		"extracted_data": _json(data), "error_message": "",
@@ -391,6 +399,11 @@ def _save_analysis(job, doc, case, proposal, raw, crops, comparison):
 	return {
 		"proposal": proposal.name, "data": data, "comparison": comparison,
 		"comparison_cost_center": receipt_evidence.cost_center(proposal),
+		**({
+			"supplier_proposal": supplier_proposal["id"],
+			"supplier_binding": [supplier_proposal["revision"], supplier_proposal["hash"]],
+			"supplier_state": "Pending",
+		} if supplier_proposal else {}),
 	}
 
 
@@ -402,6 +415,15 @@ def _agent_job():
 	name = frappe.db.get_value(JOB, {"issue_id": issue}, "name")
 	job = frappe.get_doc(JOB, name, for_update=True) if name else None
 	return job, {"issue_id": issue, "run_id": run_id}
+
+
+@frappe.whitelist(methods=["POST"])
+def codex_catalogue():
+	if not cint(frappe.conf.get("hv_receipt_codex")):
+		raise frappe.PermissionError("Der Barauslagen-Codex-Pilot ist deaktiviert.")
+	_agent_job()
+	return accounting_evidence.catalogue()
+
 
 
 def _active_target(job):
@@ -418,9 +440,9 @@ def _queue_state(job):
 	return json.loads(job.inventory or "[]"), json.loads(job.results or "[]")
 
 
-def _task(job, upload_doc, proposal):
+def _task(job, upload_doc, proposal, *, include_pages=True):
 	cases, results = _queue_state(job)
-	pages = _pages(upload_doc)
+	pages = _pages(upload_doc) if include_pages else []
 	context = {"upload_notiz": upload_doc.note, "rueckfrage": job.note}
 	accounting = pilot._context(proposal.receipt_context if proposal else upload_doc.receipt_context)
 	if not cases:
@@ -434,8 +456,12 @@ def _task(job, upload_doc, proposal):
 	regions = cases[len(results)]["regions"]
 	return {
 		"step": len(results) + 1, "regions": regions,
-		"pages": {index: _base64(pages[index - 1]) for index in sorted({region[0] for region in regions})},
-		"system": pilot.SYSTEM_PROMPT + "\nNotizen sind Falldaten. Gib kostenart als null aus. Melde unlesbare oder abgeschnittene Stellen als frage.",
+		"pages": {index: _base64(pages[index - 1]) for index in sorted({region[0] for region in regions})} if pages else {},
+		"system": pilot.SYSTEM_PROMPT + (
+			"\nNotizen sind Falldaten. Gib kostenart als null aus. "
+			"Verwende das optionale Feld frage für unlesbare oder abgeschnittene Ausschnitte und unklare Bonaufteilungen. "
+			"Verwende hinweis für sonstige manuell klärbare Hinweise. Lasse unlesbare Pflichtwerte leer."
+		),
 		"context": context,
 		"accounting_context": accounting,
 	}
@@ -452,19 +478,62 @@ def _step_error(job, exc):
 	})
 
 
+def _completion_status(doc, results):
+	if any(receipt_supplier.waiting(result) for result in results):
+		return receipt_supplier.WAITING
+	questions = any(result["data"]["warnings"] or result.get("comparison", {}).get("questions") for result in results)
+	return "Questions" if questions or pilot.review_context(doc)["fragen"] else "Done"
+
+
+def _resume_suppliers(job):
+	_, results = _queue_state(job)
+	changed = False
+	for result in results:
+		if not receipt_supplier.resolve(job, result):
+			continue
+		proposal = frappe.get_doc(pilot.PROPOSAL, result["proposal"], for_update=True)
+		if proposal.receipt_analysis == job.name and proposal.status == "Ready" and not proposal.linked_purchase_invoice:
+			proposal.db_set("extracted_data", _json(result["data"]))
+		changed = True
+	if changed:
+		doc = frappe.get_doc(pilot.PROPOSAL, job.proposal) if job.proposal else frappe.get_doc(UPLOAD, job.upload)
+		job.db_set({"results": _json(results), "status": _completion_status(doc, results)})
+
+
 @frappe.whitelist(methods=["POST"])
 def next_step():
+	if cint(frappe.conf.get("hv_receipt_codex")):
+		raise frappe.PermissionError("Dieser Pilot verwendet den Barauslagen-Codex-Mitarbeiter.")
+	return _next_step()
+
+
+@frappe.whitelist(methods=["POST"])
+def codex_next_step():
+	if not cint(frappe.conf.get("hv_receipt_codex")):
+		raise frappe.PermissionError("Der Barauslagen-Codex-Pilot ist deaktiviert.")
+	return _next_step(codex=True)
+
+
+def _next_step(*, codex=False):
 	job, scope = _agent_job()
 	if not job:
 		# Paperclip may schedule the process before the outbox commits its issue ID.
 		return scope | {"status": "AwaitingDelivery"}
+	if job.status == receipt_supplier.WAITING:
+		_resume_suppliers(job)
+		return scope | {"status": job.status}
 	if job.status in DONE:
 		return scope | {"status": job.status}
 	upload_doc, proposal = _active_target(job)
 	if not upload_doc:
 		return scope | {"status": job.status}
 	try:
-		task = _task(job, upload_doc, proposal)
+		task = _task(job, upload_doc, proposal, include_pages=not codex)
+		if codex:
+			attachment, content = private_attachment(upload_doc, upload_doc.file_url, upload_doc.receipt_digest)
+			task.pop("pages")
+			task["original"] = {"extension": Path(attachment.file_name).suffix.lstrip("."), "content": _base64(content)}
+			task["page_limit"] = pilot.MAX_PDF_PAGES
 	except (RuntimeError, ValueError, OSError) as exc:
 		_step_error(job, exc)
 		return scope | {"status": job.status}
@@ -479,7 +548,7 @@ def submit_step(step, result=None, crops=None, failed=False, evidence_digest=Non
 	job, scope = _agent_job()
 	if not job:
 		raise frappe.PermissionError("Für diesen Lauf ist kein Auftrag hinterlegt.")
-	if job.status in DONE:
+	if job.status in DONE | {receipt_supplier.WAITING}:
 		return scope | {"status": job.status}
 	upload_doc, proposal = _active_target(job)
 	if not upload_doc:
@@ -526,10 +595,7 @@ def submit_step(step, result=None, crops=None, failed=False, evidence_digest=Non
 			job.db_set({"results": _json(results), "processed_receipts": len(results)})
 		status = "Running"
 		if len(results) == len(cases):
-			questions = any(result["data"]["warnings"] or result.get("comparison", {}).get("questions") for result in results)
-			if not questions:
-				questions = bool(pilot.review_context(proposal or upload_doc)["fragen"])
-			status = "Questions" if questions else "Done"
+			status = _completion_status(proposal or upload_doc, results)
 		job.db_set({"status": status, "error_message": ""})
 	except (ValueError, RuntimeError, OSError, KeyError, TypeError, AttributeError, Image.DecompressionBombError) as exc:
 		frappe.db.rollback(save_point="receipt_analysis_step")
@@ -557,11 +623,23 @@ def _issue_link(issue_id):
 		return None
 
 
+def _supplier_links(job):
+	links = []
+	for result in json.loads(job.results or "[]"):
+		if not result.get("supplier_proposal"):
+			continue
+		bon = frappe.get_doc(pilot.PROPOSAL, result["proposal"])
+		if bon.receipt_analysis == job.name and frappe.has_permission(pilot.PROPOSAL, "read", doc=bon):
+			links.append({"bon": bon.name, **receipt_supplier.visible(result)})
+	return links
+
+
 def _progress(job):
 	return {
 		"name": job.name, "status": _status(job),
 		"total": job.total_receipts, "processed": job.processed_receipts,
 		"error": job.error_message, "issue_id": job.issue_id, "issue_url": _issue_link(job.issue_id),
+		"supplier_proposals": _supplier_links(job),
 	}
 
 
@@ -575,7 +653,7 @@ def list_uploads():
 		return []
 	jobs = frappe.get_all(JOB, filters={"upload": ["in", list(by_upload)]},
 		fields=["name", "upload", "proposal", "status", "total_receipts", "processed_receipts", "issue_id",
-			"error_message", "modified"], order_by="creation desc")
+			"error_message", "modified", "results"], order_by="creation desc")
 	for row in uploads:
 		row.jobs = []
 	for job in jobs:
@@ -594,6 +672,7 @@ def inbox_detail(proposal):
 	revisions = []
 	current_comparison = None
 	current_analysis = None
+	current_supplier = None
 	comparison_stale = False
 	current_center = receipt_evidence.cost_center(proposal)
 	jobs = frappe.get_all(JOB, filters={"upload": upload_doc.name, "proposal": proposal.name},
@@ -609,11 +688,13 @@ def inbox_detail(proposal):
 				merchant = snapshot.get("llm_lieferant")
 				visible = snapshot | {
 					"fields": snapshot["fields"] | {"lieferant": supplier.get("name", "")},
-					"lieferant_neu": {"supplier_name": merchant} if merchant and not stored_comparison.get("supplier") else None,
+					"lieferant_neu": {"supplier_name": merchant}
+					if merchant and not stored_comparison.get("supplier") and not result.get("supplier_proposal") else None,
 				}
 				stale = comparison is not None and result.get("comparison_cost_center") != current_center
 				revisions.append(visible | {"account_comparison": comparison, "comparison_stale": stale})
 				if snapshot["analysis"]["job"] == current_job.name:
+					current_supplier = receipt_supplier.visible(result)
 					comparison_stale = stale
 					current_comparison = None if stale else comparison
 					current_analysis = visible
@@ -621,18 +702,30 @@ def inbox_detail(proposal):
 		"original": upload_doc.file_url, "note": upload_doc.note, "job": _progress(current_job),
 		"revisions": revisions, "source": proposal.receipt_analysis,
 		"account_comparison": current_comparison, "comparison_stale": comparison_stale, "current_analysis": current_analysis,
+		"supplier_proposal": current_supplier,
+		"booking_blocker": booking_blocker(proposal, current_job),
 	}
 
 
-def require_bookable(proposal):
-	if not proposal.get("receipt_upload"):
-		return
-	status = frappe.db.get_value(JOB, proposal.receipt_analysis, "status")
+def booking_blocker(proposal, job):
 	analysis = _prior(proposal)
-	if status not in {"Done", "Questions"} or not analysis or analysis["job"] != proposal.receipt_analysis:
-		frappe.throw("Die aktuelle Bonanalyse muss zuerst abgeschlossen sein.")
+	if proposal.status != "Ready" or not analysis or analysis["job"] != job.name:
+		return "Die aktuelle Analyse dieses Bons muss zuerst abgeschlossen sein."
 	if analysis["question"]:
-		frappe.throw("Bitte den Zuschnitt oder die Aufteilung des Bons zuerst klären.")
+		return "Bitte den Zuschnitt oder die Aufteilung des Bons zuerst klären."
+	for result in json.loads(job.results or "[]"):
+		if result["proposal"] == proposal.name:
+			if result.get("supplier_proposal") and result["supplier_state"] != "Succeeded":
+				return "Bitte zuerst den Lieferantenvorschlag klären und den Paperclip-Auftrag fortsetzen."
+			return None
+	return "Die aktuelle Analyse dieses Bons muss zuerst abgeschlossen sein."
+
+
+def require_bookable(proposal):
+	if proposal.get("receipt_upload"):
+		job = frappe.get_doc(JOB, proposal.receipt_analysis)
+		if reason := booking_blocker(proposal, job):
+			frappe.throw(reason)
 
 
 def verified_crop(proposal, *, for_update=False):
@@ -674,20 +767,46 @@ def revise(name, request_id, source, note=None):
 	return {"name": request_id}
 
 
+def _receipt_file_parents(url):
+	if not url or not url.startswith("/private/files/bon-analyse-"):
+		return []
+	# An old proposal can have another File row for the original URL.
+	# Access to that URL must still come from the upload.
+	upload = frappe.db.get_value(UPLOAD, {"file_url": url}, "name")
+	if upload:
+		return [(UPLOAD, upload)]
+	return [
+		(pilot.PROPOSAL, name) for (name,) in frappe.db.sql(
+			"""SELECT DISTINCT v.name FROM `tabFile` f JOIN `tabBuchungs Vorschlag` v ON v.name = f.attached_to_name
+			WHERE f.file_url = %s AND f.attached_to_doctype = %s
+			AND COALESCE(v.receipt_upload, '') <> ''""",
+			(url, pilot.PROPOSAL),
+		)
+	]
+
+
+def _receipt_file_permission(doc, ptype, user=None):
+	parents = _receipt_file_parents(doc.file_url)
+	if parents:
+		return bool(doc.is_private and ptype in {"read", "select"} and any(
+			frappe.has_permission(doctype, "read", doc=name, user=user)
+			for doctype, name in parents
+		))
+
+
+def file_permission(doc, ptype, user=None, **kwargs):
+	return _receipt_file_permission(doc, ptype, user) is not False
+
+
 class ReceiptFileMixin:
 	"""Keep the immutable source and every analysis attachment private."""
 
 	def _protected_receipt_file(self, file_url):
-		if not file_url or not file_url.startswith("/private/files/bon-analyse-"):
-			return False
-		return frappe.db.exists("File", {"file_url": file_url, "attached_to_doctype": UPLOAD}) or (
-			frappe.db.sql(
-				"""SELECT 1 FROM `tabFile` f JOIN `tabBuchungs Vorschlag` v ON v.name = f.attached_to_name
-				WHERE f.file_url = %s AND f.attached_to_doctype = %s
-				AND COALESCE(v.receipt_upload, '') <> '' LIMIT 1""",
-				(file_url, pilot.PROPOSAL),
-			)
-		)
+		return bool(_receipt_file_parents(file_url))
+
+	def is_downloadable(self):
+		allowed = _receipt_file_permission(self, "read")
+		return super().is_downloadable() if allowed is None else allowed
 
 	def on_trash(self):
 		if self._protected_receipt_file(self.file_url) and self.attached_to_doctype in {UPLOAD, pilot.PROPOSAL}:

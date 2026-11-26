@@ -16,7 +16,22 @@ DISPOSITIONS = {
 	"Questions": ("done", "Bonanalyse fertig mit Rückfragen in ERPNext."),
 	"Superseded": ("cancelled", "Durch eine neuere Rückfrage ersetzt."),
 	"AnalysisError": ("blocked", "Technischer Analysefehler. In ERPNext gespeicherte Bons bleiben erhalten."),
+	"WaitingForSupplier": ("blocked", "Lieferantenvorschlag in ERPNext prüfen und diesen Auftrag fortsetzen."),
 }
+
+
+def report_batch_status(paperclip, scope, agent_id, state):
+	status, comment = DISPOSITIONS[state]
+	payload = {"status": status, "comment": comment}
+	if state in {"AnalysisError", "WaitingForSupplier"}:
+		payload["unblockDescriptor"] = {
+			"owner": {"agentId": agent_id},
+			"action": ("Lieferantenvorschlag in ERPNext entscheiden und dieses Issue erneut starten."
+				if state == "WaitingForSupplier" else "Analysefehler beheben und dieses Issue erneut starten."),
+		}
+	paperclip.request("PATCH", f"/api/issues/{scope['issue_id']}", data=payload,
+		headers={"X-Paperclip-Run-Id": scope["run_id"]})
+	return comment
 
 
 def run_batch(erp, paperclip, run_token, agent_id, vision, model, ptc):
@@ -54,9 +69,7 @@ def run_batch(erp, paperclip, run_token, agent_id, vision, model, ptc):
 				continue
 		if state not in DISPOSITIONS:
 			raise SyncError("ERPNext: Unerwarteter Analysezustand.")
-		status, comment = DISPOSITIONS[state]
-		paperclip.request("PATCH", issue_path, data={"status": status, "comment": comment}, headers=run_headers)
-		print(comment, flush=True)
+		print(report_batch_status(paperclip, result, agent_id, state), flush=True)
 		return int(state == "AnalysisError")
 	raise SyncError("Barauslagen-Auftrag konnte innerhalb dieses Laufs nicht abgeschlossen werden.")
 

@@ -87,7 +87,183 @@ möglich. Die Analyse unterstützt bis zu 20 Bons und bis zu zehn Ausschnitte je
 Bon. Koordinaten liegen bei 0 bis 1000 je Bildachse, gemessen vom linken oberen
 Rand der EXIF-korrigierten Fotoseite bzw. der gerenderten PDF-Seite.
 
-### Paperclip und Vision einrichten
+### Paperclip-Mitarbeiter Barauslagen mit Codex
+
+Für den vollständigen Codex-Ablauf zusätzlich
+`bench --site TESTSITE set-config --parse hv_receipt_codex 1` setzen.
+Alle drei Schalter sind standardmäßig aus. Die Rolle `Paperclip Bonanalyse`,
+die signierte Routine und die Site-Konfiguration für den Webhook bleiben wie
+unten beschrieben. Die Routine muss diesem einen Agenten zugewiesen sein.
+Setze für ihn `runtimeConfig.heartbeat.enabled = false` für den periodischen
+Timer und `runtimeConfig.heartbeat.maxConcurrentRuns = 1`. Die Routine weckt
+ihn je Upload oder Revision.
+
+Verwende einen absoluten Pfad zur Codex CLI **0.166.0**. Der CLI-Prozess
+benötigt eine auf dem Testhost eingerichtete Codex-Anmeldung und ein
+bildfähiges Modell wie `gpt-6.2-sol`. Der Worker benötigt Python mit
+Pillow und pypdfium2. Erzwinge bei Testsite und Worker kompatible Versionen
+von Pillow und pypdfium2, weil die Pixel des Zuschnitts überprüft werden.
+Das App-Verzeichnis muss für die Worker-Laufzeit lesbar sein. Beispiel für
+die Agent-Konfiguration (Pfade anpassen):
+
+```json
+{
+  "name": "Barauslagen",
+  "adapterType": "codex_local",
+  "runner": "legacy",
+  "adapterConfig": {
+    "engine": "cli",
+    "command": "/checkout/hausverwaltung/scripts/codex",
+    "cwd": "/isolated/worker",
+    "model": "gpt-6.2-sol",
+    "dangerouslyBypassApprovalsAndSandbox": false,
+    "extraArgs": ["-c", "sandbox_mode=\"read-only\""],
+    "instructionsFilePath": "/checkout/hausverwaltung/docs/paperclip-barauslagen-codex-agent.md",
+    "timeoutSec": 2400,
+    "env": {
+      "HV_RECEIPT_CODEX_BINARY": "/opt/codex-0.166.0/bin/codex",
+      "HV_RECEIPT_PILOT_URL": "http://isolierte-erpnext-site"
+    }
+  },
+  "runtimeConfig": {
+    "heartbeat": { "enabled": false, "maxConcurrentRuns": 1 }
+  }
+}
+```
+
+Der Startbefehl heißt `codex`, damit Paperclip den Hello-Test ausführt.
+Das Skript braucht Python mit den genannten Bildbibliotheken im `PATH`
+der Agentenlaufzeit. Die eigentliche Codex CLI steht unter dem absoluten
+Pfad in `HV_RECEIPT_CODEX_BINARY`.
+
+Hinterlege zusätzlich `HV_RECEIPT_PILOT_KEY` und `HV_RECEIPT_PILOT_SECRET`
+im Paperclip Secret Store. Lege diese Zugangsdaten für einen eigenen
+API-Benutzer mit ausschließlich der Rolle `Paperclip Bonanalyse` an.
+Der Startbefehl konfiguriert den MCP-Server für den zugewiesenen Run und
+startet genau eine Codex CLI. Paperclip behält Issue, Zuweisung, Verlauf und
+Status. ERPNext bindet die bytegenaue Originaldatei, Vorschlagsschritte
+und FAC-Leseoperationen an den von Paperclip validierten Run. Der Worker
+rendert das Original und schneidet mit Pillow lokal zu. Abgeschlossene
+Vorschläge, geprüfte Quellen und Rückfragen stehen in der Buchungs-Inbox.
+Bei `blocked` den technischen Fehler beheben und in Paperclip dasselbe
+Issue fortsetzen. ERPNext setzt beim ersten ausstehenden Bon fort.
+
+Für den Lieferantenvorschlag auf der isolierten Testsite zusätzlich
+`hv_receipt_supplier_proposals=1` und `hv_proposals_enabled=1` setzen.
+Dem separaten API-Benutzer zusätzlich `HV Proposal Agent` und über die
+Rollenkonfiguration ausschließlich Leserechte auf `Supplier` geben.
+Der Vorschlagsdienst akzeptiert für `Paperclip Bonanalyse` ausschließlich
+serverseitig autorisierte Aufrufe aus dem verifizierten Auftragskontext.
+`submit_receipt` übernimmt den Händlernamen aus der validierten Bonanalyse
+und verwendet das FAC-Vorschlagswerkzeug. Eindeutige Stammdaten haben
+Vorrang. Mehrdeutige Treffer erscheinen als Rückfrage.
+
+Unter **Bon-Uploads** den Lieferantenvorschlag öffnen. Die Sachbearbeitung
+prüft ihn in **Aktionsvorschläge**, gibt ihn frei und führt ihn aus.
+Danach das ursprüngliche Paperclip-Issue fortsetzen. Der Mitarbeiter
+übernimmt das erfolgreiche Ausführungsergebnis in den betroffenen Bon.
+Bis zur Entscheidung blockiert der Auftrag ohne Timer. Nach einem
+Ausführungsfehler zeigt die Inbox den Fehlerstatus. Nach Ablehnung und
+Wiederaufnahme bleibt der betroffene Bon zur Klärung markiert. Die
+Buchungsfreigabe erfolgt anschließend separat in **Buchungs-Inbox**.
+
+Mit **Bon prüfen** kann jeder gespeicherte Bon einzeln geöffnet werden.
+**Hinweise überspringen und manuell prüfen** blendet die Analysehinweise
+nur im Dialog aus. Fehlende Pflichtangaben werden dort ergänzt. Eine offene
+Zuschnittfrage oder ein ausstehender Lieferantenvorschlag sperrt die
+Freigabe des betroffenen Bons. Die übrigen gespeicherten Bons können
+weiter geprüft werden.
+
+Für einen synthetischen Inferenzlauf `CODEX_ROLLOUT_TRACE_ROOT` vorübergehend
+auf ein privates Verzeichnis setzen. Vergleiche die Zell-ID der
+`tool_call_started`-Ereignisse mit `code_cell_started` und
+`code_cell_ended`. Prüfe alle Inferenzanfragen auf Rohdatenmarker und
+fremde Quellen sowie jede geprüfte Kurzliste auf die erwarteten Konten und
+passenden Kostenstellen. Der Trace kann Originalbilder und MCP-Rohdaten
+enthalten. Die Modellanfragen enthalten nur Zellenausgaben und den übrigen
+Gesprächskontext. Die MCP-Schnittstelle attestiert den Zellaufruf nicht,
+und Modellcode kann Daten über seine Ausgabe offenlegen. Der Nachweis
+gilt für die geprüften synthetischen Läufe. Paperclip erhält vom
+Startbefehl nur technische Laufereignisse, keine Modell- oder
+Werkzeug-Rohausgaben. Lösche den privaten Trace nach der Auswertung.
+[Paperclip Codex-Adapter](https://docs.paperclip.ing/reference/adapters/codex/)
+
+### Produktionsvorbereitung und Abnahme
+
+1. Lege zunächst eine isolierte ERPNext-Site und eine eigene Paperclip-Company
+   an. Diese Kombination ist für die Vorbereitung festgelegt:
+   Frappe **16.16.0**, ERPNext **16.14.0**, Paperclip **2026.1117.0** mit
+   Node **24.22.3** und der Codex CLI **0.166.0**. Konfiguriere in Paperclip
+   explizit `codex_local`, `runner: legacy` und `engine: cli`. Prüfe den
+   Adapter in Paperclip und aktiviere den Mitarbeiter erst auf der
+   isolierten Site. Gleiche
+   die Renderer zwischen ERPNext und Worker ab (Pillow **13.0.0** und
+   pypdfium2 **5.15.2** für diese Kombination). Das neuere Release mit
+   Frappe **16.55.2** und ERPNext **16.53.0** verwendet pypdfium2
+   **5.14.0**. Nutze ein eigenes Worker-
+   Verzeichnis, eine dedizierte Codex-Anmeldung und ein privates Paperclip.
+2. Richte einen dedizierten ERPNext-Systembenutzer mit der Rolle
+   `Paperclip Bonanalyse` ein. Er braucht keine zusätzlichen DocType-,
+   File-, Buchhaltungs-, Freigabe- oder generischen FAC-Rollen.
+   `HV_RECEIPT_PILOT_KEY` und `HV_RECEIPT_PILOT_SECRET` sind die
+   ERPNext-API-Zugänge im Paperclip Secret Store.
+   `HV_RECEIPT_PILOT_URL` ist die ERPNext-Basisadresse des Workers.
+   `HV_RECEIPT_CODEX_BINARY` verweist auf die geprüfte CLI.
+   Paperclip verwaltet das serverseitige Signaturgeheimnis für Run-JWTs
+   und injiziert `PAPERCLIP_API_KEY`, `PAPERCLIP_API_URL` und
+   `PAPERCLIP_AGENT_ID` in den gestarteten Run. Verwende dafür keine
+   dauerhaften Board-Zugangsdaten. Lege das separate Signaturgeheimnis
+   des Routine-Webhooks in der geschützten Frappe-Site-Konfiguration
+   unter `hv_receipt_webhook_secret` ab.
+3. Richte die Sachbearbeitung mit `Accounts User` oder `Accounts Manager`
+   und dem regulären Zugriff auf ihre Uploads, Vorschläge, Lieferanten,
+   Kostenstellen und Konten ein. Uploads benötigen Anlegen-Rechte auf
+   `File` und `Buchungs Vorschlag` sowie Leserecht auf `HV Bon Upload`.
+   Freigabe und Buchung benötigen die für die Buchungs-Inbox vorgesehenen
+   Rechte auf Vorschlag, Eingangsrechnung und Journal. Originale und
+   Ausschnitte sind private Frappe-Dateien. Die Original-URL erbt das
+   Leserecht vom Upload, die Ausschnitt-URL vom Vorschlag. Das gilt auch
+   für alte Dateieinträge und Abrufe mit `fid`, unabhängig vom Dateieigentümer.
+4. App migrieren und die Routine, Agenten-UUID und Site-Adressen gemäß
+   Abschnitt unten setzen. Prüfe in beide Richtungen die Erreichbarkeit
+   ohne Zugangsdaten auszugeben. Auf der isolierten Site
+   `hv_receipt_pilot`, `hv_receipt_batch` und `hv_receipt_codex`
+   mit `bench --site TESTSITE set-config --parse KEY 1` setzen.
+   Anschließend Web-, Scheduler- und Queue-Konfiguration neu laden.
+   Auf Produktion alle drei Schalter ausgeschaltet und die Routine
+   deaktiviert lassen.
+5. Lade auf der Testsite ein synthetisches Foto mit drei Bons und ein PDF
+   mit einem fortlaufenden Bon hoch, jeweils mit Notiz. Prüfe unterschiedliche
+   Issue-IDs, höchstens einen aktiven Run, exakte Endbeträge, den Sollinhalt
+   der privaten Zuschnitte und sichtbare Vorschläge samt Gesprächslink.
+   Lege für den Kontierungsvergleich passende und fremde synthetische
+   Vergleichsbuchungen an. Werte den privaten nativen Trace wie oben aus.
+   Revidiere einen Bon und vergleiche die übrigen Vorschläge und die
+   gespeicherten früheren Fassungen. Erzwinge einen Analysefehler nach
+   Öffnen eines Schritts, prüfe `blocked` samt Blockiergrund und setze
+   dasselbe Issue fort. Teste als Analysebenutzer nach dem Lauf den
+   Direktdownload beider Dateitypen, auch mit alter File-ID. Prüfe
+   separat als berechtigte Sachbearbeitung den erfolgreichen Download.
+   Überprüfe, dass die Vorschläge keinem automatisch angelegten
+   `Purchase Invoice` oder `Journal Entry` zugeordnet sind.
+6. Zum Abschalten zuerst den Routine-Trigger deaktivieren, aktive
+   Paperclip-Läufe auslaufen lassen oder abbrechen und die drei ERPNext-
+   Schalter auf `0` setzen. Leere die Warteschlange erst nach fachlicher
+   Entscheidung über offene Aufträge. Ziehe bei dauerhafter Abschaltung
+   den API-Zugang des Analysebenutzers zurück und entferne die
+   Worker-Secrets und das Webhook-Geheimnis. Bestehende Vorschläge,
+   Originale, Ausschnitte und Revisionen bleiben erhalten. Allein
+   `hv_receipt_codex` auf `0` zu setzen gibt den früheren
+   Prozesspfad wieder frei, solange beide anderen Schalter an sind.
+   Schalte deshalb den Stapel-Pilot zusätzlich aus, wenn die Verarbeitung
+   vollständig ruhen soll.
+
+### Gemeinsame Routine und früherer Prozesspilot
+
+Für die Webhook-Einrichtung gelten unten Punkt 3 und 4. Punkt 2 beschreibt
+die historische Vision-/Claude-Variante für Sites mit deaktiviertem
+`hv_receipt_codex`.
+
 
 1. In der Testsite einen separaten API-Benutzer mit der Rolle
    `Paperclip Bonanalyse` einrichten. Die Rolle erhält keine DocType-, File-,
@@ -246,7 +422,7 @@ entscheidet über die Kontierung in ERPNext.
    Code und seine Tool-Aufrufe. Die übrigen Tests prüfen den Vertrag
    mit kontrollierten Provider-Antworten.
 
-### Codex CLI mit nativem Code Mode testen
+### Vorbereiteter Bonschritt aus dem früheren Codex-Pilot
 
 Der zweite PTC-Pilot verwendet die native JavaScript-Runtime der Codex CLI.
 Die CLI spricht Standard-MCP über stdio. `ptc_mcp_stdio.py` stellt den
