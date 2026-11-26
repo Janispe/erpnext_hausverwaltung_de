@@ -152,6 +152,40 @@ bank_proposals_site() {
     _ "$site" "$container_auth"
 }
 
+process_proposals_site() {
+  bench set-config --parse hv_process_proposals_synthetic_enabled True || return
+  bench set-config --parse hv_proposals_synthetic_enabled True || return
+  mkdir -p -- "$tools"
+  in_backend bash -c 'cd sites && ../env/bin/python ../apps/hausverwaltung/tests/process_proposals_bootstrap.py "$1"' \
+    _ "$site" <"$auth_file" >"$tools/process-proposals-fixture.json" || return
+  in_backend sh -c 'umask 077 && cat >"$1"' _ "$container_auth.process-fixture" <"$tools/process-proposals-fixture.json" || return
+  in_backend sh -c 'kill -HUP 1' || return
+  local attempt
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    if curl --disable --noproxy '*' --fail --silent --max-time 2 "$base_url/api/method/ping" | grep -q pong; then
+      break
+    fi
+    sleep 1
+  done
+  (( attempt <= 30 ))
+}
+
+process_proposals_http() {
+  [[ -s "$tools/process-proposals-fixture.json" ]] || { echo 'Synthetische Prozess-Fixture fehlt.'; return 3; }
+  python3 "$repo/tests/process_proposals_http.py" "$base_url" "$auth_file" "$tools/process-proposals-fixture.json"
+}
+
+process_proposals_transaction() {
+  in_backend bash -c 'cd sites && ../env/bin/python ../apps/hausverwaltung/tests/process_proposals_transaction.py "$1" "$2" "$2.process-fixture"' \
+    _ "$site" "$container_auth"
+}
+
+process_proposals_playwright() {
+  [[ -s "$tools/pw-py" && -s "$tools/chromium" ]] || { echo 'Playwright für Python fehlt (Schritt proposals-deps).'; return 3; }
+  python3 "$repo/tests/process_proposals_playwright.py" "$base_url" "$auth_file" "$tools/process-proposals-fixture.json" \
+    "$(<"$tools/pw-py")" "$(<"$tools/chromium")"
+}
+
 bank_proposals_playwright() {
   python3 "$repo/tests/bank_proposals_playwright.py" "$base_url" "$auth_file" "$tools/bank-proposals-fixture.json" \
     "$(<"$tools/pw-py")" "$(<"$tools/chromium")"
@@ -240,6 +274,18 @@ case "$stage" in
   quick)
     # HV_TEST_MODULE wählt für Fehlersuche ein anderes einzelnes Testmodul.
     step python-module python_module "${HV_TEST_MODULE:-hausverwaltung.hausverwaltung.doctype.mietvertrag.test_mietvertrag}"
+    if [[ ${HV_TEST_PROCESS_PROPOSALS:-0} == 1 ]]; then
+      step proposals-bootstrap proposals_bootstrap
+      step process-proposals-site process_proposals_site
+      step process-proposals-http process_proposals_http
+      step process-proposals-transaction process_proposals_transaction
+      if [[ ${HV_TEST_PROCESS_PROPOSALS_BROWSER:-0} == 1 ]]; then
+        use_node
+        step bankimport-deps bankimport_deps
+        step proposals-deps proposals_deps
+        step process-proposals-playwright process_proposals_playwright
+      fi
+    fi
     if [[ -n ${HV_TEST_FRAPPE_SPEC:-} ]]; then
       use_node
       step bankimport-deps bankimport_deps
@@ -267,6 +313,10 @@ case "$stage" in
     step bankimport-vitest bankimport_vitest
     step bankimport-playwright bankimport_playwright_mock
     step frappe-playwright frappe_playwright
+    step process-proposals-site process_proposals_site
+    step process-proposals-http process_proposals_http
+    step process-proposals-transaction process_proposals_transaction
+    step process-proposals-playwright process_proposals_playwright
     error_log
     ;;
 esac

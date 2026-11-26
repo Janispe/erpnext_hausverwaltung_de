@@ -14,6 +14,9 @@ class Action:
 	parameters: tuple = ()
 
 
+PROCESS_CREATE_ACTION = "hv.process.create_linked_doc/v1"
+PROCESS_CREATE_POLICY = "hv.process.local-synthetic-review/v1"
+PROCESS_PACKAGE_PREFIX = "PROCESS-"
 BANK_POLICY = "hv.bankimport.accounting-review/v1"
 BANK_ACTIONS = {
 	"assign_party": ("party", "Partei zuordnen", "apply_party_to_row_and_relink", ("party", "party_type")),
@@ -26,6 +29,7 @@ BANK_ACTIONS = {
 	"journal_entry": ("journal", "Journalbuchung", "create_journal_entry_for_row", ("account", "cost_center", "remarks", "splits", "wertstellungsdatum")),
 }
 ACTIONS = {
+	PROCESS_CREATE_ACTION: Action(PROCESS_CREATE_POLICY, "process_task"),
 	domain.ACTION: Action(domain.POLICY, "synthetic"),
 	"hv.cash_receipt.book/v1": Action("hv.cash_receipt.accounting-review/v1", "receipt"),
 	**{action: Action(domain.DOC_POLICY, "doc") for action in domain.DOC_ACTIONS},
@@ -36,7 +40,7 @@ ACTIONS = {
 
 def public(action):
 	spec = ACTIONS.get(action)
-	return spec is not None and spec.surface != "receipt"
+	return spec is not None and spec.surface in {"synthetic", "doc", "bankimport"}
 
 
 BANK_ACTION_NAMES = tuple(key for key, action in ACTIONS.items() if action.surface == "bankimport")
