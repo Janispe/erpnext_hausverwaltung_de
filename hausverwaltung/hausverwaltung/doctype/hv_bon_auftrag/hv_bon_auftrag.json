@@ -26,7 +26,9 @@
   "evidence_result",
   "evidence_context_digest",
   "evidence_attempt",
-  "evidence_run_id"
+  "evidence_run_id",
+  "codex_run_id",
+  "codex_run_created"
  ],
  "fields": [
   {
@@ -145,6 +147,18 @@
    "fieldname": "evidence_run_id",
    "fieldtype": "Data",
    "label": "Paperclip-Lauf des Vergleichs"
+  },
+  {
+   "fieldname": "codex_run_id",
+   "fieldtype": "Data",
+   "label": "Aktueller Paperclip-Lauf",
+   "read_only": 1
+  },
+  {
+   "fieldname": "codex_run_created",
+   "fieldtype": "Data",
+   "label": "Paperclip-Lauf erstellt",
+   "read_only": 1
   }
  ],
  "permissions": [],
