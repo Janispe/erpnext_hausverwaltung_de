@@ -272,6 +272,12 @@ class TestReceiptBatch(IntegrationTestCase):
 				conflict = self.codex_save("p20-shifted", resumed, [[20, 10, 0, 510, 1000]], raw)
 				self.assertEqual(conflict["status"], "ReceiptConflict")
 				self.assertEqual(conflict["receipt_id"], first["receipt_id"])
+				partial_overlap = self.codex_save("p20-overlap", resumed, [[20, 495, 0, 1000, 1000]], raw)
+				self.assertEqual(partial_overlap["status"], "ReceiptConflict")
+				self.assertEqual(partial_overlap["receipt_id"], first["receipt_id"])
+				self.assertEqual(frappe.db.count(batch.pilot.PROPOSAL, {"receipt_upload": name}), 1)
+				bon = frappe.get_doc(batch.pilot.PROPOSAL, first["receipt_id"])
+				self.assertIsNone(batch.booking_blocker(bon, frappe.get_doc(batch.JOB, name)))
 				with self.assertRaises(ValueError):
 					batch.codex_complete([])
 				second = self.codex_save("p20-right", resumed, [[20, 510, 0, 1000, 1000]], raw)
@@ -284,6 +290,40 @@ class TestReceiptBatch(IntegrationTestCase):
 		self.assertEqual(stored, attachment)
 		self.assertEqual(frappe.db.count(batch.pilot.PROPOSAL, {"receipt_upload": name}), 2)
 		self.assertEqual(json.loads(frappe.db.get_value(batch.JOB, name, "checked_empty_pages")), list(range(1, 20)))
+
+	def test_legacy_submit_cannot_supersede_open_codex_revision(self):
+		upload = self.upload(self.fixture())
+		regions = [[1, 0, 0, 1000, 1000]]
+		raw = self.raw_analysis(12.50)
+		with patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
+			with self.scope(upload):
+				first = self.codex_save("photo", batch.codex_assignment()["task"], regions, raw)
+				batch.codex_complete([])
+			bon = first["receipt_id"]
+			revision = batch.revise(bon, str(uuid.uuid4()), upload, "Testkorrektur")["name"]
+			older = self.scope(revision, run_created="2026-01-01T00:00:00.000000+00:00")
+			current = self.scope(revision, run_created="2026-01-01T00:00:01.000000+00:00")
+			with older:
+				batch.codex_assignment()
+			with current:
+				task = batch.codex_assignment()["task"]
+				self.assertEqual(self.codex_save("photo-revised", task, regions, raw)["receipt_id"], bon)
+			with older, self.assertRaises(frappe.PermissionError):
+				batch.submit_step(0)
+			self.assertEqual(frappe.db.get_value(batch.JOB, revision, "status"), "Running")
+			with current:
+				self.assertEqual(batch.codex_complete([])["status"], "Questions")
+
+	def test_no_receipts_finishes_with_manual_review_request_at_upload(self):
+		upload = self.upload(self.fixture(is_pdf=True), is_pdf=True)
+		with self.scope(upload), patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
+			batch.codex_assignment()
+			self.assertEqual(batch.codex_complete([1, 2, 3])["status"], "Questions")
+			row = next(row for row in batch.list_uploads() if row["name"] == upload)
+			self.assertTrue(row["file_url"])
+			job, = row["jobs"]
+			self.assertIn("Bitte das private Original manuell prüfen", job["error"])
+			self.assertEqual(job["processed"], 0)
 
 	def test_pdf_pages_and_overlaps_are_checked(self):
 		name = self.upload(self.fixture(is_pdf=True), is_pdf=True)

@@ -27,8 +27,9 @@ Speichere fertige Bons unmittelbar mit `submit_receipt`. Verwende pro Bon eine
 stabile kurze Kennung aus seiner Lage und, soweit lesbar, seiner Belegnummer.
 Prüfe bei Wiederaufnahme zuerst die gespeicherten Kennungen und Bereiche. Bei
 `ReceiptConflict` liefert ERPNext den bereits gespeicherten Bon. Verwende dessen
-Referenz, wenn es derselbe Bon ist. Wenn sich zwei verschiedene Bons nicht
-eindeutig abgrenzen lassen, halte den Auftrag mit `fail_analysis` zur Klärung an.
+Referenz, wenn es derselbe Bon ist. Speichere verschiedene Bons mit eindeutig
+getrennten Bereichen. Wenn sich die Bons nicht eindeutig abgrenzen lassen,
+halte den Auftrag mit `fail_analysis` zur Klärung an.
 Bei `mode: revision` bearbeitest du ausschließlich den einzelnen markierten
 Bon und beachtest die Revisionsnotiz.
 
@@ -45,7 +46,8 @@ mit `suggest_supplier` einen Vorschlag für den gespeicherten Bon einreichen.
 
 `complete_analysis` schließt den Auftrag mit der Liste der Seiten ohne Bon ab.
 Bei einer Einzelrevision ist diese Liste leer. ERPNext prüft bei einem
-Stapel die Abdeckung durch gespeicherte Bons und leere Seiten. Speichere im
+Stapel die Abdeckung durch gespeicherte Bons und leere Seiten. Falls kein
+Bon erkennbar war, bittet ERPNext am Upload um manuelle Prüfung. Speichere im
 Modus `upload_question` stattdessen eine kurze deutschsprachige Antwort mit
 `answer_upload_question`. Nutze den bisherigen Rückfragenverlauf und nenne
 relevante Seiten und Unsicherheiten. Technische Fehler kannst du mit

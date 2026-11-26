@@ -668,16 +668,6 @@ def _codex_comparison(job, doc, scope, raw, attempt, digest):
 	return json.loads(job.evidence_result)
 
 
-def _same_area(a, b):
-	if not _overlap(a, b):
-		return False
-	_, x1, y1, x2, y2 = a
-	_, a1, b1, a2, b2 = b
-	intersection = (min(x2, a2) - max(x1, a1)) * (min(y2, b2) - max(y1, b1))
-	union = (x2 - x1) * (y2 - y1) + (a2 - a1) * (b2 - b1) - intersection
-	return 5 * intersection >= 3 * union
-
-
 @frappe.whitelist(methods=["POST"])
 def codex_save_receipt(receipt_key, source_digest, regions, receipt, attachment, evidence_attempt=None, evidence_digest=None):
 	job, scope = _codex_job()
@@ -696,14 +686,13 @@ def codex_save_receipt(receipt_key, source_digest, regions, receipt, attachment,
 	for saved in _saved_receipts(results):
 		if sorted(saved["regions"]) == sorted(regions):
 			return scope | {"status": "Running", **saved, "processed_receipts": len(results)}
-		if saved["receipt_key"] == receipt_key or any(_same_area(a, b) for a in regions for b in saved["regions"]):
+		if saved["receipt_key"] == receipt_key or any(_overlap(a, b) for a in regions for b in saved["regions"]):
 			return scope | {"status": "ReceiptConflict", **saved, "processed_receipts": len(results)}
 	if len(results) >= (1 if proposal else MAX_RECEIPTS):
 		raise ValueError("Für diesen Auftrag können keine weiteren Bons gespeichert werden.")
 	file = _worker_attachment(attachment, len(regions))
 	comparison = _codex_comparison(job, proposal or upload_doc, scope, receipt, evidence_attempt, evidence_digest)
-	overlap = any(_overlap(a, b) for item in _saved_receipts(results) for a in regions for b in item["regions"])
-	case = {"regions": regions, "question": "Bon-Ausschnitte überlappen. Bitte die Abgrenzung klären." if overlap else ""}
+	case = {"regions": regions, "question": ""}
 	saved = _save_analysis(job, upload_doc, case, proposal, receipt, None, comparison, attachment=file)
 	saved["receipt_key"] = receipt_key
 	results.append(saved)
@@ -753,8 +742,9 @@ def codex_complete(empty_pages):
 	):
 		raise ValueError("Die bereits gespeicherten Bons und leeren Seiten decken den Auftrag nicht ab.")
 	status = _completion_status(proposal or upload_doc, results) if results else "Questions"
+	message = "" if results else "Kein eindeutiger Bon erkannt. Bitte das private Original manuell prüfen."
 	job.db_set(receipt_evidence.clear() | {
-		"status": status, "error_message": "", "checked_empty_pages": _json(sorted(set(empty_pages))),
+		"status": status, "error_message": message, "checked_empty_pages": _json(sorted(set(empty_pages))),
 	})
 	return scope | {"status": status}
 
@@ -779,6 +769,8 @@ def submit_step(step, result=None, crops=None, failed=False, evidence_digest=Non
 	job, scope = _agent_job()
 	if not job:
 		raise frappe.PermissionError("Für diesen Lauf ist kein Auftrag hinterlegt.")
+	if cint(frappe.conf.get("hv_receipt_codex")) and not job.is_upload_question:
+		raise frappe.PermissionError("Dieser Pilot verwendet den Barauslagen-Codex-Mitarbeiter.")
 	if job.status in DONE | {receipt_supplier.WAITING}:
 		return scope | {"status": job.status}
 	upload_doc, proposal = _active_target(job)
@@ -800,8 +792,6 @@ def submit_step(step, result=None, crops=None, failed=False, evidence_digest=Non
 				frappe.throw("Bitte eine Antwort mit 1 bis 4000 Zeichen übermitteln.")
 			job.db_set({"answer": answer, "status": "Answered", "error_message": ""})
 		return scope | {"status": job.status}
-	if cint(frappe.conf.get("hv_receipt_codex")):
-		raise frappe.PermissionError("Dieser Pilot verwendet den Barauslagen-Codex-Mitarbeiter.")
 	if answer is not None:
 		frappe.throw("Dieser Analyseschritt erwartet keine Antwort auf eine Stapelrückfrage.")
 	cases, results = _queue_state(job)
