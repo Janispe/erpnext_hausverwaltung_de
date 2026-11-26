@@ -325,6 +325,37 @@ class TestReceiptBatch(IntegrationTestCase):
 			self.assertIn("Bitte das private Original manuell prüfen", job["error"])
 			self.assertEqual(job["processed"], 0)
 
+	def test_saved_codex_revision_closes_after_manual_booking(self):
+		regions = [[1, 0, 0, 1000, 1000]]
+		raw = self.raw_analysis(12.50)
+		with patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
+			for finish in (lambda: batch.codex_complete([]), batch.codex_fail, batch.codex_assignment):
+				with self.subTest(finish=finish):
+					upload = self.upload(self.fixture())
+					with self.scope(upload):
+						first = self.codex_save("photo", batch.codex_assignment()["task"], regions, raw)
+						batch.codex_complete([])
+					bon = first["receipt_id"]
+					revision = batch.revise(bon, str(uuid.uuid4()), upload, "Testkorrektur")["name"]
+					with self.scope(revision):
+						task = batch.codex_assignment()["task"]
+						self.assertEqual(self.codex_save("photo-revised", task, regions, raw)["receipt_id"], bon)
+						job = frappe.get_doc(batch.JOB, revision)
+						proposal = frappe.get_doc(batch.pilot.PROPOSAL, bon)
+						self.assertIsNone(batch.booking_blocker(proposal, job))
+						# Insert the state that a successful manual booking commits.
+						proposal.db_set({"status": "Booked", "linked_purchase_invoice": "SYNTHETIC-INVOICE"})
+						saved_file = proposal.file_url
+						saved_results = job.results
+						self.assertEqual(finish()["status"], "Done")
+						job.reload()
+						proposal.reload()
+						self.assertEqual(job.status, "Done")
+						self.assertEqual(job.results, saved_results)
+						self.assertEqual(proposal.status, "Booked")
+						self.assertEqual(proposal.linked_purchase_invoice, "SYNTHETIC-INVOICE")
+						self.assertEqual(proposal.file_url, saved_file)
+
 	def test_pdf_pages_and_overlaps_are_checked(self):
 		name = self.upload(self.fixture(is_pdf=True), is_pdf=True)
 		cases = {"bons": [

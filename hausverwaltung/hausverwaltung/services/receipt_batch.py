@@ -443,14 +443,17 @@ def codex_catalogue():
 
 
 
-def _active_target(job, *, saved_revision=False):
+def _active_target(job, *, saved_revision=False, allow_booked=False):
 	upload_doc = frappe.get_doc(UPLOAD, job.upload, for_update=True)
 	proposal = frappe.get_doc(pilot.PROPOSAL, job.proposal, for_update=True) if job.proposal else None
-	statuses = {"Processing", "Ready"} if saved_revision and job.processed_receipts else {"Processing"}
-	if proposal and (proposal.receipt_analysis != job.name or proposal.status not in statuses
-		or proposal.linked_purchase_invoice):
-		job.db_set("status", "Superseded")
-		return None, None
+	if proposal:
+		saved = saved_revision and job.processed_receipts
+		statuses = {"Processing", "Ready"} if saved else {"Processing"}
+		active = proposal.status in statuses and not proposal.linked_purchase_invoice
+		booked = allow_booked and saved and proposal.status == "Booked" and proposal.linked_purchase_invoice
+		if proposal.receipt_analysis != job.name or not (active or booked):
+			job.db_set("status", "Superseded")
+			return None, None
 	return upload_doc, proposal
 
 
@@ -587,6 +590,11 @@ def _saved_receipts(results):
 		"supplier_requested": bool(item.get("supplier_proposal"))} for item in results]
 
 
+def _finish_booked_revision(job, scope):
+	job.db_set(receipt_evidence.clear() | {"status": "Done", "error_message": "", "checked_empty_pages": "[]"})
+	return scope | {"status": "Done"}
+
+
 @frappe.whitelist(methods=["POST"])
 def codex_assignment():
 	job, scope = _codex_job(opening=True)
@@ -598,9 +606,11 @@ def codex_assignment():
 	if job.status == receipt_supplier.WAITING:
 		_resume_suppliers(job)
 		return scope | {"status": job.status}
-	upload_doc, proposal = _active_target(job, saved_revision=True)
+	upload_doc, proposal = _active_target(job, saved_revision=True, allow_booked=True)
 	if not upload_doc:
 		return scope | {"status": job.status}
+	if proposal and proposal.linked_purchase_invoice:
+		return _finish_booked_revision(job, scope)
 	try:
 		extension, content, page_count = _codex_source(upload_doc)
 	except (RuntimeError, ValueError, OSError) as exc:
@@ -626,11 +636,11 @@ def codex_assignment():
 	return scope | {"status": "Running", "task": task}
 
 
-def _codex_target(job):
+def _codex_target(job, *, closing=False):
 	if not job or job.status != "Running" or job.is_upload_question:
 		raise frappe.PermissionError("Kein laufender Codex-Auftrag zur Bonanalyse.")
-	upload_doc, proposal = _active_target(job, saved_revision=True)
-	if not upload_doc:
+	upload_doc, proposal = _active_target(job, saved_revision=True, allow_booked=closing)
+	if not upload_doc and not closing:
 		raise frappe.PermissionError("Dieser Bon-Auftrag ist nicht mehr aktuell.")
 	return upload_doc, proposal
 
@@ -731,7 +741,11 @@ def codex_complete(empty_pages):
 	job, scope = _codex_job()
 	if job and job.status in DONE | {receipt_supplier.WAITING}:
 		return scope | {"status": job.status}
-	upload_doc, proposal = _codex_target(job)
+	upload_doc, proposal = _codex_target(job, closing=True)
+	if not upload_doc:
+		return scope | {"status": job.status}
+	if proposal and proposal.linked_purchase_invoice:
+		return _finish_booked_revision(job, scope)
 	_, results = _queue_state(job)
 	page_count = upload_doc.source_page_count
 	if not isinstance(empty_pages, list) or any(type(page) is not int or not 1 <= page <= page_count for page in empty_pages):
@@ -756,7 +770,11 @@ def codex_fail():
 		return submit_step(0, failed=True)
 	if job and job.status in DONE | {receipt_supplier.WAITING}:
 		return scope | {"status": job.status}
-	_codex_target(job)
+	upload_doc, proposal = _codex_target(job, closing=True)
+	if not upload_doc:
+		return scope | {"status": job.status}
+	if proposal and proposal.linked_purchase_invoice:
+		return _finish_booked_revision(job, scope)
 	job.db_set(receipt_evidence.clear() | {
 		"status": "AnalysisError",
 		"error_message": "Codex-Analyse unterbrochen. Gespeicherte Bons bleiben erhalten. Paperclip-Auftrag fortsetzen.",
