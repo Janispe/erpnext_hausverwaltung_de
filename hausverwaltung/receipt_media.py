@@ -49,3 +49,21 @@ def render_pages(content, extension, page_limit, *, page_numbers=None, preview=F
 		image = ImageOps.exif_transpose(original).convert("RGB")
 		image.thumbnail((3000, 3000), Image.Resampling.LANCZOS)
 		return [_encoded(image, "PNG")]
+
+
+def receipt_attachment(crops):
+	if len(crops) == 1:
+		return crops[0], "png"
+	from reportlab.lib.utils import ImageReader
+	from reportlab.pdfgen.canvas import Canvas
+
+	buffer = io.BytesIO()
+	pdf = Canvas(buffer, invariant=True, pageCompression=True)
+	for crop in crops:
+		image = ImageReader(io.BytesIO(crop))
+		width, height = image.getSize()
+		pdf.setPageSize((width / 2, height / 2))
+		pdf.drawImage(image, 0, 0, width / 2, height / 2)
+		pdf.showPage()
+	pdf.save()
+	return buffer.getvalue(), "pdf"

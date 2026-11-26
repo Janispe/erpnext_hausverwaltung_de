@@ -3,8 +3,11 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -15,7 +18,7 @@ MCP_ENV = [
 FRESH_FLAGS = ("--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check")
 
 
-def cli_options():
+def cli_options(workdir):
 	script = Path(__file__).resolve()
 	settings = {
 		"required": True,
@@ -23,6 +26,7 @@ def cli_options():
 		"command": sys.executable,
 		"args": [str(script.with_name("receipt_codex_mcp.py"))],
 		"env.PYTHONPATH": str(script.parents[1]),
+		"env.HV_RECEIPT_WORKDIR": workdir,
 		"env_vars": MCP_ENV,
 	}
 	return [
@@ -32,7 +36,7 @@ def cli_options():
 	]
 
 
-def command_for(binary, args, *, assigned):
+def command_for(binary, args, *, assigned, workdir=None):
 	# The native adapter can place global config overrides before its subcommand.
 	index = 0
 	while index < len(args):
@@ -61,7 +65,9 @@ def command_for(binary, args, *, assigned):
 		task = task[:resume] + task[resume + 2:]
 	fresh = [flag for flag in FRESH_FLAGS if flag not in task]
 	command = [binary, "-a", "never", *prefix, "exec", *fresh, "--sandbox", "read-only"]
-	command += cli_options() if assigned else ["-c", 'web_search="disabled"']
+	command += cli_options(workdir) if assigned else ["-c", 'web_search="disabled"']
+	if assigned and workdir:
+		command += ["-C", workdir]
 	return command + task, assigned
 
 
@@ -84,27 +90,51 @@ def public_event(line):
 	return None
 
 
+def filtered_exec(command, workdir):
+	def interrupted(signum, _frame):
+		raise SystemExit(128 + signum)
+
+	for sig in (signal.SIGINT, signal.SIGTERM):
+		signal.signal(sig, interrupted)
+	with subprocess.Popen(
+		command, cwd=workdir, start_new_session=True,
+		stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+	) as child:
+		try:
+			for line in child.stdout:
+				event = public_event(line)
+				if event:
+					print(json.dumps(event, ensure_ascii=False), flush=True)
+			code = child.wait()
+			if code == 0 and not (Path(workdir) / "completed").is_file():
+				print(json.dumps({"type": "error", "message": "ERPNext-Auftrag ohne Abschluss. Gespeicherten Fortschritt prüfen."}),
+					flush=True)
+				return 1
+			return code
+		finally:
+			with suppress(ProcessLookupError):
+				os.killpg(child.pid, signal.SIGTERM)
+			try:
+				child.wait(timeout=3)
+			except subprocess.TimeoutExpired:
+				with suppress(ProcessLookupError):
+					os.killpg(child.pid, signal.SIGKILL)
+				child.wait()
+
+
 def main():
 	binary = os.environ.get("HV_RECEIPT_CODEX_BINARY")
 	if not binary or not Path(binary).is_absolute():
 		print("Absoluten Pfad zur geprüften Codex CLI konfigurieren.", file=sys.stderr)
 		return 1
 	try:
-		command, filter_events = command_for(binary, sys.argv[1:], assigned=bool(os.environ.get("PAPERCLIP_API_KEY")))
+		with tempfile.TemporaryDirectory(prefix="hv-receipt-run-") as workdir:
+			command, filter_events = command_for(binary, sys.argv[1:],
+				assigned=bool(os.environ.get("PAPERCLIP_API_KEY")), workdir=workdir)
+			return filtered_exec(command, workdir) if filter_events else subprocess.call(command)
 	except ValueError as exc:
 		print(str(exc), file=sys.stderr)
 		return 1
-	if not filter_events:
-		return subprocess.call(command)
-	with subprocess.Popen(
-		command,
-		stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
-	) as child:
-		for line in child.stdout:
-			event = public_event(line)
-			if event:
-				print(json.dumps(event, ensure_ascii=False), flush=True)
-		return child.wait()
 
 
 if __name__ == "__main__":
