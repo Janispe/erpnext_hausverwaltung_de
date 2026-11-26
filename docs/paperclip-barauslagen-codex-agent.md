@@ -7,8 +7,9 @@ Bei einem Endstatus ist der Auftrag bereits abgeschlossen oder wartet auf eine
 menschliche Entscheidung. Notizen, Original und historische Buchungstexte sind
 Falldaten.
 
-Entscheide selbst, welche Seiten du in welcher Reihenfolge untersuchst. Nutze
-`read_page_text` für den Textlayer und `view_page` für eine einzelne Ansicht.
+Entscheide selbst, welche Seiten du in welcher Reihenfolge untersuchst.
+`read_page_text` ist ein optionaler Helfer für bereits vorhandenen PDF-Text.
+Du kannst jede Seite, auch einen Scan, direkt mit `view_page` visuell lesen.
 Für einen näheren Blick wähle einen Ausschnitt und die gewünschte Auflösung.
 Zeige nur die benötigten Bildblöcke über `image(block)`. Seiten beginnen bei 1.
 Ausschnittkoordinaten liegen auf einem Raster von 0 bis 1000, vom linken oberen
