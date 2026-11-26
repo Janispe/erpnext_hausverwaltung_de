@@ -320,7 +320,7 @@ class TestReceiptBatch(IntegrationTestCase):
 			batch.codex_assignment()
 			self.assertEqual(batch.codex_complete([1, 2, 3])["status"], "Questions")
 			row = next(row for row in batch.list_uploads() if row["name"] == upload)
-			self.assertTrue(row["file_url"])
+			self.assertTrue(frappe.db.get_value(batch.UPLOAD, upload, "file_url"))
 			job, = row["jobs"]
 			self.assertIn("Bitte das private Original manuell prüfen", job["error"])
 			self.assertEqual(job["processed"], 0)
