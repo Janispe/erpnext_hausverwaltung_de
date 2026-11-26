@@ -4,7 +4,7 @@ Disabled by default; only a new isolated synthetic site may explicitly enable
 hv_proposals_synthetic_enabled. The request commits core+business+audit together.
 No method here commits, changes users or bypasses normal document permissions.
 """
-from functools import wraps
+from functools import partial, wraps
 from contextlib import contextmanager
 from contextvars import ContextVar
 from uuid import uuid4
@@ -111,8 +111,19 @@ def verified_job_submission(receipt_upload):
 		_paperclip_submission.reset(token)
 
 
-def _actor(human=False):
-	enabled()
+
+def process_pilot_enabled():
+	return (
+		frappe.conf.get("hv_process_proposals_synthetic_enabled") is True
+		and frappe.conf.get("hv_disposable_test_site") in (True, 1)
+	)
+
+def _actor(human=False, *, action=None):
+	if action == registry.PROCESS_CREATE_ACTION:
+		if not process_pilot_enabled():
+			_deny()
+	else:
+		enabled()
 	user = frappe.session.user
 	if not user or user == "Guest":
 		_deny()
@@ -135,13 +146,15 @@ def _actor(human=False):
 	return user
 
 
-def _api(function):
+def _api(function=None, *, action=None, read=False):
+	if function is None:
+		return partial(_api, action=action, read=read)
 	@wraps(function)
 	def wrapped(*args, **kwargs):
 		previous_messages = list(frappe.local.message_log)
-		token = _writing.set(function.__name__ not in READ_METHODS)
+		token = _writing.set(not read and function.__name__ not in READ_METHODS)
 		try:
-			_actor()
+			_actor(action=action)
 			with service_scope():
 				return function(*args, **kwargs)
 		except (frappe.PermissionError, frappe.DoesNotExistError):
@@ -331,7 +344,7 @@ def readable_record(doc, user):
 			return False
 		enabled()
 		if doc.doctype == PACKAGE:
-			if doc.name.startswith("BANK-"):
+			if doc.name.startswith(("BANK-", registry.PROCESS_PACKAGE_PREFIX)):
 				return False
 			if not _visible(doc.name, user=user):
 				return False
@@ -621,7 +634,7 @@ def submit(key, package, payload, dependencies=None, action=domain.ACTION, packa
 	if action not in (domain.ACTION, *domain.DOC_ACTIONS) or not isinstance(key, str) or not 1 <= len(key) <= 120:
 		frappe.throw("Unknown action or invalid request key")
 	enabled(action)
-	if isinstance(package, str) and package.upper().startswith((domain.RECEIPT_PACKAGE_PREFIX, "BANK-")):
+	if isinstance(package, str) and package.upper().startswith((domain.RECEIPT_PACKAGE_PREFIX, "BANK-", registry.PROCESS_PACKAGE_PREFIX)):
 		_deny()
 	operation = _parse_operation(action, payload)
 	if isinstance(package, str) and package.upper().startswith(domain.RECEIPT_UPLOAD_PACKAGE_PREFIX):

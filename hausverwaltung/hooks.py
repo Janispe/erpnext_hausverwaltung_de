@@ -570,3 +570,7 @@ has_permission["File"] = [
 doc_events.setdefault("File", {})["before_validate"] = f"{_abnahme_module}.guard_attachment"
 
 before_migrate = ["hausverwaltung.proposals.install.refresh_module_map"]
+
+process_engine_task_detail_extensions = [
+	"hausverwaltung.hv_proposals.process_tasks.task_detail_extension",
+]
