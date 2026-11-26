@@ -592,10 +592,11 @@ def codex_assignment():
 	job, scope = _codex_job(opening=True)
 	if not job:
 		return scope | {"status": "AwaitingDelivery"}
+	if job.status in DONE:
+		return scope | {"status": job.status}
+	job.db_set({"codex_run_id": scope["run_id"], "codex_run_created": scope["run_created"]})
 	if job.status == receipt_supplier.WAITING:
 		_resume_suppliers(job)
-		return scope | {"status": job.status}
-	if job.status in DONE:
 		return scope | {"status": job.status}
 	upload_doc, proposal = _active_target(job, saved_revision=True)
 	if not upload_doc:
@@ -605,7 +606,6 @@ def codex_assignment():
 	except (RuntimeError, ValueError, OSError) as exc:
 		_step_error(job, exc)
 		return scope | {"status": job.status}
-	job.db_set({"codex_run_id": scope["run_id"], "codex_run_created": scope["run_created"]})
 	_open_run(job, scope)
 	cases, results = _queue_state(job)
 	task = {

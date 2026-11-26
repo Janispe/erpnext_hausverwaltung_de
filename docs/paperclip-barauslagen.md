@@ -113,7 +113,8 @@ ihn je Upload oder Revision.
 Verwende einen absoluten Pfad zur Codex CLI **0.166.0**. Der CLI-Prozess
 benötigt eine auf dem Testhost eingerichtete Codex-Anmeldung und ein
 bildfähiges Modell wie `gpt-6.2-sol`. Der Worker benötigt Python mit
-Pillow und pypdfium2. Die PDF-Seiten und Zuschnitte werden ausschließlich auf dem Worker gerendert.
+Pillow, pypdfium2 und ReportLab für mehrseitige Bon-Anhänge. Die PDF-Seiten
+und Zuschnitte werden ausschließlich auf dem Worker gerendert.
 ERPNext speichert die gelieferten Anhangsbytes unverändert.
 Das App-Verzeichnis muss für die Worker-Laufzeit lesbar sein. Beispiel für
 die Agent-Konfiguration (Pfade anpassen):

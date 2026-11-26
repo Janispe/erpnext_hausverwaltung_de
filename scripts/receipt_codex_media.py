@@ -9,7 +9,6 @@ from PIL import Image, ImageOps
 
 from hausverwaltung.receipt_media import _encoded, receipt_attachment
 
-FULL_PAGE = [0, 0, 1000, 1000]
 MAX_ATTACHMENT_BYTES = 24 * 1024 * 1024
 
 
