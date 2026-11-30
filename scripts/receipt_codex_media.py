@@ -39,7 +39,11 @@ class ReceiptSource:
 		if self.is_pdf:
 			import pypdfium2 as pdfium
 
-			with closing(pdfium.PdfDocument(self.path)) as doc, closing(doc[number - 1]) as page, closing(page.get_textpage()) as layer:
+			with (
+				closing(pdfium.PdfDocument(self.path)) as doc,
+				closing(doc[number - 1]) as page,
+				closing(page.get_textpage()) as layer,
+			):
 				count = min(max(layer.count_chars() - offset, 0), 3000)
 				if count:
 					value = layer.get_text_range(offset, count)[:4000]
@@ -48,8 +52,12 @@ class ReceiptSource:
 		return {"page": number, "text": value, "next_offset": next_offset}
 
 	def region(self, bounds):
-		if (not isinstance(bounds, list) or len(bounds) != 4 or any(type(item) is not int for item in bounds)
-			or not (0 <= bounds[0] < bounds[2] <= 1000 and 0 <= bounds[1] < bounds[3] <= 1000)):
+		if (
+			not isinstance(bounds, list)
+			or len(bounds) != 4
+			or any(type(item) is not int for item in bounds)
+			or not (0 <= bounds[0] < bounds[2] <= 1000 and 0 <= bounds[1] < bounds[3] <= 1000)
+		):
 			raise ValueError("Invalid normalized crop.")
 		return bounds
 
@@ -61,8 +69,12 @@ class ReceiptSource:
 
 			with closing(pdfium.PdfDocument(self.path)) as doc, closing(doc[number - 1]) as page:
 				width, height = page.get_size()
-				crop = (width * left / 1000, height * (1000 - bottom) / 1000,
-					width * (1000 - right) / 1000, height * top / 1000)
+				crop = (
+					width * left / 1000,
+					height * (1000 - bottom) / 1000,
+					width * (1000 - right) / 1000,
+					height * top / 1000,
+				)
 				extent = max(width * (right - left), height * (bottom - top)) / 1000
 				scale = min(max_side / extent, 16000 / max(width, height))
 				with closing(page.render(scale=scale, crop=crop)) as bitmap:
@@ -71,8 +83,14 @@ class ReceiptSource:
 			with Image.open(self.path, formats=["PNG", "JPEG"]) as source:
 				upright = ImageOps.exif_transpose(source)
 				width, height = upright.size
-				image = upright.crop((width * left // 1000, height * top // 1000,
-					(width * right + 999) // 1000, (height * bottom + 999) // 1000)).convert("RGB")
+				image = upright.crop(
+					(
+						width * left // 1000,
+						height * top // 1000,
+						(width * right + 999) // 1000,
+						(height * bottom + 999) // 1000,
+					)
+				).convert("RGB")
 		image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
 		return image
 
@@ -98,4 +116,10 @@ class ReceiptSource:
 		path = self.path.with_name(f"{key}.{extension}")
 		path.write_bytes(content)
 		self.attachments[key] = (path, regions)
-		return {"attachment_id": key, "path": str(path), "format": extension, "regions": regions, "size": len(content)}
+		return {
+			"attachment_id": key,
+			"path": str(path),
+			"format": extension,
+			"regions": regions,
+			"size": len(content),
+		}

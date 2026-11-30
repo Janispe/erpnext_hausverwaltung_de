@@ -35,12 +35,12 @@ JOB_TOOLS = [
 	tool("get_assignment", "Open the assigned upload. Returns the local original path, upload note, page count and saved receipt references."),
 	tool("read_page_text", "Read up to 3000 characters from a single PDF page. Use offset 0 initially and next_offset to continue.",
 		page=PAGE, offset={"type": "integer", "minimum": 0}),
-	tool("view_page", "Render one selected page or zoom into a region [left, top, right, bottom] (0–1000, top-left origin). "
+	tool("view_page", "Render one selected page or zoom into a region [left, top, right, bottom] (0-1000, top-left origin). "
 		"Use [0,0,1000,1000] for the whole page. The longest side is limited to 1400 pixels. "
 		"Pass the MCP image block to the Code Mode image helper only when needed.",
 		page=PAGE, bounds=BOUNDS, max_side={"type": "integer", "minimum": 64, "maximum": 1400}),
 	tool("prepare_attachment", "Make a local final PNG (one region) or PDF (several regions, in reading order). "
-		"Each region is [page,left,top,right,bottom] on the same 0–1000 grid as view_page. "
+		"Each region is [page,left,top,right,bottom] on the same 0-1000 grid as view_page. "
 		"Returns an attachment ID and path, with no image payload.",
 		regions=REGIONS, max_side=RESOLUTION),
 	tool("submit_receipt", "Save one finished receipt with its prepared attachment. If you have verified accounting evidence "
