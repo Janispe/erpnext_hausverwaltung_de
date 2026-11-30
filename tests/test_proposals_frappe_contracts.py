@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1] / "hausverwaltung"
 sys.path.insert(0, str(APP.parent))
-from hausverwaltung.proposals import domain as d
+from hausverwaltung.proposals import domain as d, registry
 
 
 class ProjectionContracts(unittest.TestCase):
@@ -73,6 +73,25 @@ class ProjectionContracts(unittest.TestCase):
 		with self.assertRaises(ValueError): d.binding(self.ref("a") | {"revision": True})
 		self.assertNotEqual(d.digest({"revision": 1}), d.digest({"revision": 2}))
 
+	def test_confidence_is_hash_bound_and_optional_for_existing_revisions(self):
+		meta = {"title": "Buchung", "summary": "Test"}
+		before = d.metadata(meta)
+		self.assertNotIn("confidence", before)
+		after = d.metadata(meta | {"confidence": {"level": "hoch", "score": 0.9}})
+		self.assertNotEqual(d.digest(before), d.digest(after))
+		for invalid in ({"level": "unknown"}, {"level": "hoch", "score": True},
+			{"level": "hoch", "score": float("nan")}, {"level": "hoch", "score": 1.1}):
+			with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+				d.metadata(meta | {"confidence": invalid})
+
+	def test_bank_actions_and_receipt_surface_are_registered(self):
+		self.assertEqual({registry.ACTIONS[key].kind for key in registry.BANK_ACTION_NAMES},
+			{"party", "invoice", "split", "abschlag", "kredit", "payment", "transfer", "journal"})
+		self.assertTrue(registry.public(d.ACTION))
+		self.assertFalse(registry.public("hv.cash_receipt.book/v1"))
+		self.assertNotIn("confirmed_after_contract_end_invoices",
+			registry.ACTIONS["hv.bankimport.reconcile_invoices/v1"].parameters)
+
 
 class AdapterContracts(unittest.TestCase):
 	def setUp(self):
@@ -106,12 +125,12 @@ class AdapterContracts(unittest.TestCase):
 		self.modules = patch.dict(sys.modules, {"frappe": self.fake, "frappe.utils": utils,
 			"frappe.model": ModuleType("frappe.model"), "frappe.model.document": document})
 		self.modules.start()
-		for name in ("hausverwaltung.proposals.frappe_service", "hausverwaltung.proposals.frappe_guards"):
+		for name in ("hausverwaltung.proposals.frappe_service", "hausverwaltung.proposals.frappe_guards", "hausverwaltung.proposals.doc_actions"):
 			sys.modules.pop(name, None)
 		self.service = importlib.import_module("hausverwaltung.proposals.frappe_service")
 
 	def tearDown(self):
-		for name in ("hausverwaltung.proposals.frappe_service", "hausverwaltung.proposals.frappe_guards"):
+		for name in ("hausverwaltung.proposals.frappe_service", "hausverwaltung.proposals.frappe_guards", "hausverwaltung.proposals.doc_actions"):
 			sys.modules.pop(name, None)
 		self.modules.stop()
 
@@ -124,6 +143,104 @@ class AdapterContracts(unittest.TestCase):
 		with self.assertRaises(self.Denied): self.service._actor(human=True)
 		self.request.headers.clear();self.request.cookies.clear()
 		with self.assertRaises(self.Denied): self.service._actor(human=True)
+
+	def test_administrator_reviews_but_never_acts_as_agent(self):
+		# Frappe gibt Administrator jede Rolle, auch die Agentenrolle.
+		self.roles.update({"HV Proposal Agent", "System Manager"})
+		self.session.user = "Administrator"
+		self.fake.local.login_manager.user = "Administrator"
+		try:
+			self.assertEqual(self.service._actor(human=True), "Administrator")
+			self.assertIn("HV Proposal Reviewer", self.service.roles_of("Administrator"))
+			self.assertNotIn("HV Proposal Agent", self.service.roles_of("Administrator"))
+			self.assertIn("HV Proposal Agent", self.service.roles_of("reviewer-synthetic"))
+			# Prüfen ja, einreichen nie: sonst könnte Administrator eigene Vorschläge freigeben.
+			with self.assertRaises(self.Denied):
+				self.service.submit("admin-key", "ADMIN-PKG", {"label": "x"})
+			with self.assertRaises(self.Denied):
+				self.service.revise({"id": "HVP-1", "revision": 1, "hash": "0" * 64}, {"label": "x"})
+		finally:
+			del self.session.user
+			self.fake.local.login_manager.user = self.session.user
+		with self.assertRaises(self.Denied):
+			self.service._actor(human=True)
+
+	def test_administrator_cannot_approve_existing_own_proposal(self):
+		# Bestandsvorschläge aus der Zeit, als Administrator noch einreichen konnte.
+		from unittest.mock import MagicMock
+
+		self.roles.update({"HV Proposal Agent", "System Manager"})
+		self.session.user = "Administrator"
+		self.fake.local.login_manager.user = "Administrator"
+		admin, agent = "Administrator", "agent-synthetic"
+		# (Vorschlag, aktuelle Revision, Ereignisse als (Art, Akteur, Revision))
+		cases = {
+			"HVP-OWN": (1, [("Created", admin, 1)]),
+			"HVP-FOREIGN": (1, [("Created", agent, 1)]),
+			"HVP-ADMIN-REVISION": (2, [("Created", agent, 1), ("Revised", admin, 2)]),
+			"HVP-SUPERSEDED": (3, [("Created", agent, 1), ("Revised", admin, 2), ("Revised", agent, 3)]),
+		}
+		audit = [{"proposal": name, "kind": kind, "actor": actor, "number": number, "revision_hash": f"h{number}"}
+			for name, (_, events) in cases.items() for kind, actor, number in events]
+		self.fake.db.exists = lambda doctype, filters: doctype == self.service.AUDIT and any(
+			all(event[key] == value for key, value in filters.items()) for event in audit)
+		docs = {name: SimpleNamespace(name=name, action=self.service.domain.ACTION, status="Pending",
+			current_revision=revision, revision_hash=f"h{revision}") for name, (revision, _) in cases.items()}
+		approve = MagicMock()
+		stubs = {"_binding": lambda binding: binding, "_lock_for": lambda name: None,
+			"_exact": lambda binding: (docs[binding["id"]], {}), "_target": lambda body, right: None,
+			"_checked": lambda doc, body: {"status": "Pending"}, "_fresh": lambda doc, body: None,
+			"_approve": approve, "_event": lambda *a, **kw: None, "_invalidate": lambda *a, **kw: None,
+			"_response": lambda doc, body: {"status": doc.status}}
+
+		def ref(name):
+			return {"id": name, "revision": docs[name].current_revision, "hash": "0" * 64}
+
+		try:
+			with patch.multiple(self.service, **stubs):
+				for blocked in ("HVP-OWN", "HVP-ADMIN-REVISION"):
+					with self.assertRaises(self.Denied):
+						self.service.review(ref(blocked), True)
+				approve.assert_not_called()
+				self.assertEqual(self.service.review(ref("HVP-OWN"), False, "passt nicht")["status"], "Rejected")
+				for allowed in ("HVP-FOREIGN", "HVP-SUPERSEDED"):
+					self.service.review(ref(allowed), True)
+				self.assertEqual([call.args[0].name for call in approve.call_args_list],
+					["HVP-FOREIGN", "HVP-SUPERSEDED"])
+		finally:
+			del self.session.user
+			self.fake.local.login_manager.user = self.session.user
+
+	def test_administrator_executes_only_with_browser_session(self):
+		from unittest.mock import MagicMock
+
+		class Reached(Exception):
+			pass
+
+		self.roles.update({"HV Proposal Agent", "System Manager"})
+		self.session.user = "Administrator"
+		self.fake.local.login_manager.user = "Administrator"
+		ref = {"id": "HVP-1", "revision": 1, "hash": "0" * 64}
+		loaded = MagicMock(side_effect=Reached)
+		try:
+			with patch.multiple(self.service, _binding=loaded, _bindings=loaded):
+				# API-Schlüssel statt Browser-Sitzung: abgewiesen, bevor ein Vorschlag geladen wird.
+				self.request.headers["Authorization"] = "token synthetic:secret"
+				with self.assertRaises(self.Denied):
+					self.service.execute(ref)
+				with self.assertRaises(self.Denied):
+					self.service.execute_ready("PKG", [ref])
+				loaded.assert_not_called()
+				# Mit echter Browser-Sitzung geht es weiter bis zum Laden.
+				self.request.headers.clear()
+				with self.assertRaises(Reached):
+					self.service.execute(ref)
+				with self.assertRaises(Reached):
+					self.service.execute_ready("PKG", [ref])
+		finally:
+			self.request.headers.clear()
+			del self.session.user
+			self.fake.local.login_manager.user = self.session.user
 
 	def test_disabled_guest_disabled_user_and_website_user_block(self):
 		self.fake.conf["hv_proposals_synthetic_enabled"] = False
@@ -285,7 +402,7 @@ class PackageContracts(unittest.TestCase):
 	def test_execute_ready_topological_skip_and_stop(self):
 		refs={x:{"id":x,"revision":1,"hash":"a"*64} for x in "abc"}
 		docs={x:SimpleNamespace(name=x,target="SYN-"+x,package="g",status="Approved") for x in refs}
-		bodies={x:{"dependencies":[refs["a"]] if x=="b" else []} for x in refs}
+		bodies={x:{"action":d.ACTION,"payload":{"target":"SYN-"+x},"dependencies":[refs["a"]] if x=="b" else []} for x in refs}
 		self.fake.db.savepoint=lambda x:None;self.fake.db.rollback=lambda **kw:None
 		def execute(ref):
 			if ref["id"]=="b": raise ValueError("stop")
@@ -337,6 +454,164 @@ class PackageContracts(unittest.TestCase):
 		self.assertEqual(self.fake.flags["has_permission_check_logs"],["existing permission"])
 		with patch.object(self.service,"_visible",return_value=[object()]),patch.object(self.service,"_reference",return_value=None):
 			self.assertTrue(self.service.readable_record(doc,"other-user"))
+
+	def test_doc_payload_validation_and_target_generation(self):
+		created = d.doc_payload(d.DOC_CREATE_ACTION, {"doctype": "Customer", "values": {"customer_name": "Test"}})
+		self.assertEqual(created, {"doctype": "Customer", "values": {"customer_name": "Test"}, "submit": False})
+		self.assertEqual(d.doc_target(d.DOC_CREATE_ACTION, created), "NEW:Customer")
+		updated = d.doc_payload(d.DOC_UPDATE_ACTION, {"doctype": "Customer", "name": "C-1", "values": {"customer_name": "Neu"}})
+		self.assertEqual(d.doc_target(d.DOC_UPDATE_ACTION, updated), "C-1")
+		submitted = d.doc_payload(d.DOC_SUBMIT_ACTION, {"doctype": "Sales Invoice", "name": "SINV-1"})
+		self.assertEqual(d.doc_target(d.DOC_SUBMIT_ACTION, submitted), "SINV-1")
+		for bad_action, bad_payload in (
+			(d.DOC_CREATE_ACTION, {"doctype": "Customer", "values": {}}),
+			(d.DOC_CREATE_ACTION, {"doctype": "Customer", "values": {"a": 1}, "submit": "yes"}),
+			(d.DOC_UPDATE_ACTION, {"doctype": "Customer", "values": {"a": 1}}),
+			(d.DOC_SUBMIT_ACTION, {"doctype": "Sales Invoice", "name": "SINV-1", "values": {"a": 1}}),
+		):
+			with self.assertRaises(ValueError):
+				d.doc_payload(bad_action, bad_payload)
+
+	def test_production_and_synthetic_flags_stay_isolated(self):
+		self.fake.conf = {"hv_proposals_enabled": True}
+		self.assertEqual(self.service._enabled_actions(), list(d.DOC_ACTIONS))
+		with self.assertRaises(self.Denied):
+			self.service.enabled(d.ACTION)
+		self.service.enabled(d.DOC_CREATE_ACTION)
+		self.fake.conf = {"hv_proposals_synthetic_enabled": True}
+		self.assertEqual(self.service._enabled_actions(), [d.ACTION, *registry.BANK_ACTION_NAMES])
+		with self.assertRaises(self.Denied):
+			self.service.enabled(d.DOC_CREATE_ACTION)
+
+	def test_bank_response_hides_internal_state_from_public_result(self):
+		doc = SimpleNamespace(
+			name="HVP-BANK-1",
+			current_revision=1,
+			revision_hash="a" * 64,
+			status="Succeeded",
+			package="BANK-1",
+			action="hv.bankimport.assign_party/v1",
+			result=json.dumps({
+				"doctype": "Bank Transaction",
+				"id": "BT-1",
+				"name": "BT-1",
+				"by": "rev@hv4.invalid",
+				"at": "2026-11-18",
+				"state": {"bank_transaction": "BT-1", "allocated": 100},
+			}),
+		)
+		body = {"action": doc.action, "dependencies": [], "preview": {}}
+		with patch.object(self.fake, "parse_json", json.loads, create=True):
+			response = self.service._response(doc, body)
+		self.assertEqual(set(response["result"]), {"doctype", "id", "name", "by", "at"})
+		self.assertNotIn("state", response["result"])
+
+	def test_doc_actions_module_has_no_bypass_and_blocks_sensitive_doctypes(self):
+		doc_actions = importlib.import_module("hausverwaltung.proposals.doc_actions")
+		tree = ast.parse((APP / "proposals/doc_actions.py").read_text())
+		for node in ast.walk(tree):
+			if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+				self.assertNotIn(node.func.attr, {"commit", "set_user"})
+				self.assertFalse(any(kw.arg == "ignore_permissions" for kw in node.keywords))
+		for blocked in ("User", "Has Role", "User Permission", "Server Script", "HV Action Proposal", "FAC Tool Configuration"):
+			with self.assertRaises(self.Denied):
+				doc_actions._allowed_doctype(blocked)
+
+	def test_doc_actions_execute_requires_human_session(self):
+		self.fake.conf = {"hv_proposals_enabled": True}
+		self.roles = {"HV Proposal Agent"}
+		self.session.user = "agent-doc"
+		doc = SimpleNamespace(name="HVP-1", current_revision=1, revision_hash="a" * 64, action=d.DOC_CREATE_ACTION, package="pkg", status="Approved", target="NEW:Customer")
+		body = {"action": d.DOC_CREATE_ACTION, "policy": d.DOC_POLICY, "payload": {"doctype": "Customer", "values": {"customer_name": "A"}, "submit": False}, "dependencies": [], "preview": {}}
+		with patch.object(self.service, "_lock_for"), patch.object(self.service, "_exact", return_value=(doc, body)):
+			with self.assertRaises(self.Denied):
+				self.service.execute({"id": "HVP-1", "revision": 1, "hash": "a" * 64})
+
+	def test_doc_actions_read_checks_field_and_table_permissions(self):
+		doc_actions = importlib.import_module("hausverwaltung.proposals.doc_actions")
+		child_meta = SimpleNamespace(
+			istable=True,
+			is_virtual=False,
+			fields=[SimpleNamespace(fieldname="phone", fieldtype="Data"), SimpleNamespace(fieldname="secret_col", fieldtype="Data")],
+			get_permitted_fieldnames=lambda parenttype=None, user=None, permission_type="read": (
+				{"phone", "secret_col"} if user == "privileged" else {"phone"}
+			),
+		)
+		parent_meta = SimpleNamespace(
+			name="Contact",
+			module="Contacts",
+			issingle=False,
+			istable=False,
+			is_virtual=False,
+			is_submittable=False,
+			get_field=lambda f: {
+				"first_name": SimpleNamespace(fieldname="first_name", fieldtype="Data"),
+				"secret_note": SimpleNamespace(fieldname="secret_note", fieldtype="Data"),
+				"phone_nos": SimpleNamespace(fieldname="phone_nos", fieldtype="Table", options="Contact Phone"),
+			}.get(f),
+			get_permitted_fieldnames=lambda user=None, permission_type="read": (
+				{"first_name", "secret_note", "phone_nos"} if user == "privileged" else {"first_name", "phone_nos"}
+			),
+		)
+		target_doc = SimpleNamespace(
+			doctype="Contact",
+			name="CON-1",
+			docstatus=0,
+			get=lambda f: [{"phone": "123", "secret_col": "hidden"}] if f == "phone_nos" else None,
+		)
+		self.fake.get_meta = lambda dt: child_meta if dt == "Contact Phone" else parent_meta
+		self.fake.get_doc = lambda *a, **kw: target_doc
+		self.fake.has_permission = lambda *a, **kw: True
+
+		scalar_payload = {"doctype": "Contact", "name": "CON-1", "values": {"secret_note": "neu"}}
+		scalar_preview = {"changes": [{"field": "secret_note", "before": "alt", "after": "neu"}]}
+		self.assertIs(
+			doc_actions.check_read_access(d.DOC_UPDATE_ACTION, scalar_payload, user="privileged", preview=scalar_preview),
+			target_doc,
+		)
+		with self.assertRaises(self.Denied):
+			doc_actions.check_read_access(d.DOC_UPDATE_ACTION, scalar_payload, user="restricted", preview=scalar_preview)
+
+		table_payload = {"doctype": "Contact", "name": "CON-1", "values": {"phone_nos": [{"phone": "456"}]}}
+		self.assertIs(
+			doc_actions.check_read_access(d.DOC_UPDATE_ACTION, table_payload, user="privileged"),
+			target_doc,
+		)
+		with self.assertRaises(self.Denied):
+			doc_actions.check_read_access(d.DOC_UPDATE_ACTION, table_payload, user="restricted")
+
+		cleaned_doc = SimpleNamespace(doctype="Contact", name="CON-1", docstatus=0, get=lambda f: [] if f == "phone_nos" else None)
+		self.fake.get_doc = lambda *a, **kw: cleaned_doc
+		cleaned_payload = {"doctype": "Contact", "name": "CON-1", "values": {"phone_nos": [{"phone": "789"}]}}
+		snapshot_preview = {
+			"before": {"child_fields": {"phone_nos": ["phone", "secret_col"]}},
+			"changes": [{"field": "phone_nos", "before": '[{"phone": "123", "secret_col": "hidden"}]', "after": '[{"phone": "789"}]'}],
+		}
+		self.assertIs(
+			doc_actions.check_read_access(d.DOC_UPDATE_ACTION, cleaned_payload, user="privileged", preview=snapshot_preview),
+			cleaned_doc,
+		)
+		with self.assertRaises(self.Denied):
+			doc_actions.check_read_access(d.DOC_UPDATE_ACTION, cleaned_payload, user="restricted", preview=snapshot_preview)
+		with self.assertRaises(self.Denied):
+			doc_actions.check_read_access(
+				d.DOC_UPDATE_ACTION,
+				cleaned_payload,
+				user="restricted",
+				preview={"changes": snapshot_preview["changes"]},
+			)
+
+	def test_doc_actions_preview_formats_full_tables_and_long_strings(self):
+		doc_actions = importlib.import_module("hausverwaltung.proposals.doc_actions")
+		table_a = doc_actions._format_value([{"account": "4000", "amount": 100}, {"account": "4100", "amount": 200}])
+		table_b = doc_actions._format_value([{"account": "4000", "amount": 100}, {"account": "4100", "amount": 999}])
+		self.assertNotEqual(table_a, table_b)
+		self.assertIn("999", table_b)
+		self.assertIn("200", table_a)
+		long_a = "A" * 300 + "TAIL_ONE"
+		long_b = "A" * 300 + "TAIL_TWO"
+		self.assertEqual(doc_actions._format_value(long_a), long_a)
+		self.assertNotEqual(doc_actions._format_value(long_a), doc_actions._format_value(long_b))
 
 
 if __name__ == "__main__": unittest.main()

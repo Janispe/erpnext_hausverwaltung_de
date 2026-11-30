@@ -1054,13 +1054,14 @@ def seed_e2e_bankauszug() -> dict:
 	return {"name": doc.name}
 
 
-def seed_e2e_betriebskostenabrechnung() -> dict:
+def seed_e2e_betriebskostenabrechnung(submit: bool = True) -> dict:
 	from hausverwaltung.hausverwaltung.test_booking_safeguards import bk_fixture, bk_head
 
 	_check_disposable_site()
 	immobilie, _, _, _ = bk_fixture()
 	head = bk_head(immobilie)
-	head.submit()
+	if submit:
+		head.submit()
 	return {"name": head.name}
 
 
@@ -1171,6 +1172,114 @@ def seed_e2e_purchase_cockpit() -> dict:
 		"tag": tag, "supplier": supplier.name, "costCenter": _ensure_cost_center(company),
 		"bk": cost_type("Betriebskostenart", " BK"), "nonBk": cost_type("Kostenart nicht umlagefaehig", " Sonstige"),
 	}
+
+
+def seed_e2e_receipts() -> dict:
+	_check_disposable_site()
+	from base64 import b64encode
+	from io import BytesIO
+	from uuid import uuid4
+
+	from PIL import Image, ImageDraw
+
+	from hausverwaltung.hausverwaltung.test_booking_safeguards import fixture
+
+	company, center, _, _, _ = fixture(compact=True)
+	values = seed_e2e_purchase_cockpit()
+	for key, root, account_type in (("cash", "Asset", "Cash"), ("clearing", "Liability", "")):
+		parent = frappe.db.get_value("Account", {"company": company, "root_type": root, "is_group": 1})
+		values[key] = frappe.get_doc({
+			"doctype": "Account", "account_name": f"{values['tag']} {key}", "company": company,
+			"parent_account": parent, "account_type": account_type, "is_group": 0,
+		}).insert().name
+	image = Image.new("RGB", (144, 80), "white")
+	draw = ImageDraw.Draw(image)
+	draw.text((10, 10), f"TESTBON\nEUR 42.50\n{uuid4().hex[:12]}", fill="black")
+	file = BytesIO()
+	image.save(file, format="PNG")
+	return values | {"costCenter": center, "original": b64encode(file.getvalue()).decode("ascii")}
+
+
+def bind_e2e_receipt_issue(upload: str, issue_id: str) -> None:
+	_check_disposable_site()
+	from uuid import UUID
+
+	from hausverwaltung.hausverwaltung.services import receipt_batch
+
+	frappe.db.set_value(receipt_batch.JOB, str(UUID(upload)), {
+		"issue_id": str(UUID(issue_id)),
+		"status": "Dispatched",
+	})
+	frappe.db.commit()
+
+
+
+def prepare_e2e_receipt_ptc(upload: str) -> None:
+	"""Stage one synthetic accounting comparison on an already linked pilot issue."""
+	_check_disposable_site()
+	from uuid import UUID
+
+	from hausverwaltung.hausverwaltung.services import receipt_batch
+
+	job = frappe.get_doc(receipt_batch.JOB, str(UUID(upload)), for_update=True)
+	if job.proposal or not job.issue_id or job.results or job.status not in {"Dispatched", "Running"}:
+		frappe.throw("Der synthetische Pilot braucht einen zugeordneten, noch unbearbeiteten Upload.")
+	job.db_set({
+		"status": "Running",
+		"inventory": '[{"regions":[[1,0,0,1000,1000]],"question":""}]',
+		"total_receipts": 1,
+	})
+	frappe.db.commit()
+
+
+
+def prepare_e2e_receipt(name: str, supplier: str, category: str) -> None:
+	_check_disposable_site()
+	from hausverwaltung.hausverwaltung.services.receipt_pilot import PROPOSAL, verified_original
+
+	proposal = frappe.get_doc(PROPOSAL, name, for_update=True)
+	if proposal.status != "Pending" or not proposal.receipt_digest:
+		frappe.throw("Die E2E-Fixture erwartet einen neuen Bon.")
+	verified_original(proposal)
+	proposal.db_set({"status": "Ready", "extracted_data": frappe.as_json({
+		"waehrung": "EUR", "belegsumme": 42.5,
+		"fields": {"lieferant": supplier, "rechnungsdatum": "2026-10-04", "rechnungsname": name},
+		"buchungspositionen": [{"betrag": 42.5, "kostenart": category, "umlagefaehig": "Kostenart nicht umlagefaehig"}],
+	})})
+
+
+def prepare_e2e_receipt_manual_batch(upload: str, supplier: str, category: str) -> list[str]:
+	_check_disposable_site()
+	from hausverwaltung.hausverwaltung.services import receipt_batch as batch
+
+	job = frappe.get_doc(batch.JOB, upload, for_update=True)
+	doc = frappe.get_doc(batch.UPLOAD, upload)
+	if job.results or job.status != "Queued":
+		frappe.throw("Die E2E-Fixture erwartet einen neuen Bon-Upload.")
+	merchant = frappe.db.get_value("Supplier", supplier, "supplier_name")
+	crop = batch._pages(doc, [1])[1]
+	results = []
+	for index in range(3):
+		question = "Der Rand des dritten Bons ist abgeschnitten." if index == 2 else ""
+		case = {"regions": [[1, 0, 0, 1000, 1000]], "question": question}
+		raw = {"haendler": merchant, "datum": "2026-10-04", "waehrung": "EUR", "gesamtbetrag": 42.50,
+			"positionen": [{"beschreibung": "Testmaterial", "betrag": 42.50}]}
+		if index == 0:
+			raw["hinweis"] = "Kontierung bitte mit dem Bon abgleichen."
+		comparison = {"supplier": {"name": supplier, "supplier_name": merchant}, "candidates": [], "questions": []}
+		result = batch._save_analysis(job, doc, case, None, raw, [crop], comparison)
+		bon = frappe.get_doc(batch.pilot.PROPOSAL, result["proposal"])
+		result["data"]["fields"]["rechnungsname"] = bon.name
+		result["data"]["buchungspositionen"] = [
+			{"betrag": 42.50, "kostenart": category, "umlagefaehig": "Kostenart nicht umlagefaehig"},
+		]
+		bon.db_set("extracted_data", batch._json(result["data"]))
+		if index == 1:
+			batch.pilot.set_context(bon, {"zahlungskonto": batch.pilot._context(doc.receipt_context)["zahlungskonto"]})
+		results.append(result)
+		job.db_set("results", batch._json(results))
+	job.db_set({"total_receipts": 3, "processed_receipts": 3, "status": "Questions"})
+	return [result["proposal"] for result in results]
 
 
 def _ensure_e2e_rent_income_accounts(company: str) -> None:

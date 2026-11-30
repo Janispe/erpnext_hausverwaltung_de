@@ -13,6 +13,20 @@ frappe.provide("hausverwaltung.buchen_cockpit");
 
 const HV_COCKPIT_STYLE_ID = "hv-buchen-cockpit-styles";
 const HV_COCKPIT_API = "hausverwaltung.hausverwaltung.page.buchen_cockpit.buchen_cockpit";
+const HV_RECEIPT_ACTION_API = "hausverwaltung.proposals.receipt_action";
+
+hausverwaltung.buchen_cockpit.execute_receipt = async (name, binding) => {
+	const { message } = await frappe.call({ method: `${HV_RECEIPT_ACTION_API}.execute`, args: { name, binding } });
+	if (message.status === "Stale") {
+		frappe.msgprint(__("Die Buchungsdaten haben sich geändert. Bitte den Bon erneut prüfen und freigeben."));
+		return null;
+	}
+	if (message.status === "Cancelled") {
+		frappe.msgprint(__("Rechnung oder Ausgleich für diesen Bon wurde storniert."));
+		return null;
+	}
+	return message.result;
+};
 const HV_BULK_API = "hausverwaltung.hausverwaltung.services.bulk_extraction";
 const HV_DRAFT_KEY_PI = "hv_buchen_cockpit_draft_pi_v1";
 const HV_DRAFT_KEY_SI = "hv_buchen_cockpit_draft_si_v1";
@@ -424,7 +438,7 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 	// Date-Defaults aus opts ableiten — wenn aus dem Wizard/Inbox-Flow vorgefüllt,
 	// werden sie als default ins field-Schema gepackt (kein nachträgliches
 	// set_value nötig → kein Datepicker-onChange-Loop).
-	const _default_rechnungsdatum = opts.rechnungsdatum || frappe.datetime.get_today();
+	const _default_rechnungsdatum = opts.rechnungsdatum || (opts._receipt ? "" : frappe.datetime.get_today());
 	const _default_wertstellungsdatum = opts.wertstellungsdatum || "";
 	const _default_zahlungsart = opts.zahlungsart || "Überweisung / Bankimport";
 	const _default_zahlung_sofort =
@@ -433,6 +447,7 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 			: HV_PI_DIRECT_PAYMENT_TYPES.includes(_default_zahlungsart);
 
 	const fields = [
+		...(opts._receipt ? [{ fieldtype: "HTML", fieldname: "receipt_review_notes" }] : []),
 		{
 			fieldtype: "Link",
 			fieldname: "aus_vorlage",
@@ -487,6 +502,7 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 			),
 		},
 		{ fieldtype: "Section Break", label: __("Bezahlung") },
+		...(opts._receipt ? opts._receipt_context_fields : [
 		{
 			fieldtype: "Select",
 			fieldname: "zahlungsart",
@@ -549,17 +565,27 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 					};
 				},
 		},
+		]),
 		{
 			fieldtype: "Small Text",
 			fieldname: "zahlungsbemerkung",
 			label: __("Zahlungsbemerkung"),
 			default: opts.zahlungsbemerkung || "",
-			depends_on: "eval:doc.zahlung_sofort",
+			depends_on: opts._receipt ? undefined : "eval:doc.zahlung_sofort",
 		},
+		...(opts._receipt ? [
+			{ fieldtype: "HTML", options: `<a href="${frappe.utils.escape_html(opts._receipt_original || opts._attached_file)}"
+				target="_blank" rel="noopener">${__("Originalbeleg öffnen")} ↗</a>
+				${opts._receipt_original ? ` · <a href="${frappe.utils.escape_html(opts._attached_file)}"
+					target="_blank" rel="noopener">${__("Bon-Ausschnitt öffnen")} ↗</a>` : ""}` },
+			{ fieldtype: "Currency", fieldname: "beleg_brutto_bestaetigt", label: __("Bestätigter Brutto-Endbetrag (EUR)"), default: opts.beleg_brutto_bestaetigt, reqd: 1 },
+			{ fieldtype: "Check", fieldname: "beleg_eur_bestaetigt", label: __("Der Originalbeleg ist in EUR ausgestellt"), reqd: 1 },
+		] : []),
 		{ fieldtype: "Section Break", label: __("Positionen") },
 		{
 			fieldtype: "Select",
 			fieldname: "eingabemodus",
+			read_only: opts._receipt ? 1 : 0,
 			label: __("Eingabemodus"),
 			options: ["Kostenart", "Konto"].join("\n"),
 			default: "Kostenart",
@@ -568,7 +594,7 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 				"Kostenart: Picker zeigt die Stammdaten der gewählten Position-Typ. Konto: direkt das Konto wählen — Kostenart wird automatisch zugeordnet. Pro Zeile wird zusätzlich ausgewählt, ob umlegbar oder nicht."
 			),
 			onchange() {
-				apply_eingabemodus(dialog);
+				apply_eingabemodus(dialog, { clear_existing: !opts._receipt });
 			},
 		},
 		{
@@ -598,8 +624,9 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 					fieldtype: "Select",
 					fieldname: "typ",
 					label: __("Typ"),
-					options: ["umlegbar", "nicht umlegbar"].join("\n"),
-					default: "umlegbar",
+					options: (opts._receipt ? ["", "umlegbar", "nicht umlegbar"] : ["umlegbar", "nicht umlegbar"]).join("\n"),
+					default: opts._receipt ? "" : "umlegbar",
+					reqd: opts._receipt ? 1 : 0,
 					in_list_view: 1,
 					columns: 2,
 					description: __("Bestimmt, welche Stammdaten/Konten im Picker angezeigt werden."),
@@ -614,6 +641,7 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 				{
 					fieldtype: "Autocomplete",
 					fieldname: "kostenart",
+					reqd: opts._receipt ? 1 : 0,
 					label: __("Kostenart"),
 					options: [],
 					in_list_view: 1,
@@ -655,12 +683,20 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 					fieldtype: "Link",
 					fieldname: "kostenstelle",
 					label: __("Kostenstelle"),
+					read_only: opts._receipt ? 1 : 0,
+					default: opts._receipt_kostenstelle || "",
 					options: "Cost Center",
 					in_list_view: 1,
 					columns: 2,
 					get_query: () => ({
 						query: `${HV_COCKPIT_API}.toplevel_kostenstelle_query`,
 					}),
+				},
+				{
+					fieldtype: "Small Text",
+					fieldname: "beschreibung",
+					label: __("Beschreibung"),
+					hidden: opts._receipt ? 0 : 1,
 				},
 				{
 					fieldtype: "Link",
@@ -684,23 +720,45 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 		},
 	];
 
+	let manual_receipt_review = false;
 	const dialog = new frappe.ui.Dialog({
-		title: __("Ausgabe erfassen"),
+		title: opts._receipt ? __("Bon prüfen") : __("Ausgabe erfassen"),
 		size: "extra-large",
 		fields,
-		primary_action_label: __("Buchen"),
+		primary_action_label: opts._receipt ? __("Freigeben und buchen") : __("Buchen"),
 		primary_action(values) {
+			if (opts._receipt) {
+				if (opts._receipt_blocker || !opts._receipt_review ||
+					(opts._receipt_manual_reason && !manual_receipt_review)) return;
+				values._receipt_manual_review = manual_receipt_review;
+				values._receipt_context = Object.fromEntries(opts._receipt_context_fields.map(({ fieldname }) =>
+					[fieldname, values[fieldname] || ""]));
+				values.zahlung_sofort = 1;
+				for (const row of values.positionen || []) {
+					row.kostenstelle = values.kostenstelle;
+					row.umlagefaehig = {
+						"nicht umlegbar": "Kostenart nicht umlagefaehig",
+						"umlegbar": "Betriebskostenart",
+					}[row.typ] || "";
+				}
+			}
 			submit_eingangsrechnung(dialog, values);
 		},
-		secondary_action_label: __("Entwurf verwerfen"),
-		secondary_action() {
-			hv_draft_clear(HV_DRAFT_KEY_PI);
-			dialog.clear();
-			frappe.show_alert({ message: __("Entwurf gelöscht."), indicator: "blue" });
-		},
+		...(!opts._receipt ? {
+			secondary_action_label: __("Entwurf verwerfen"),
+			secondary_action() {
+				hv_draft_clear(HV_DRAFT_KEY_PI);
+				dialog.clear();
+				frappe.show_alert({ message: __("Entwurf gelöscht."), indicator: "blue" });
+			},
+		} : {}),
 	});
 
-	hv_attach_autosave(dialog, HV_DRAFT_KEY_PI);
+	if (opts._receipt) {
+		dialog._hv_receipt_review = opts._receipt_review;
+	} else {
+		hv_attach_autosave(dialog, HV_DRAFT_KEY_PI);
+	}
 
 	// Restore defaults from opts (explicit wins over draft)
 	const stored_draft = hv_draft_load(HV_DRAFT_KEY_PI);
@@ -723,6 +781,31 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 	}
 
 	dialog.show();
+	if (opts._receipt) {
+		const escape = frappe.utils.escape_html;
+		const list = (items) => `<ul>${items.map((item) => `<li>${escape(item)}</li>`).join("")}</ul>`;
+		const notes = dialog.fields_dict.receipt_review_notes.$wrapper;
+		const manual_reason = !opts._receipt_blocker && opts._receipt_manual_reason;
+		notes.html(`${opts._receipt_blocker ? `<p class="text-danger">${escape(opts._receipt_blocker)}</p>` : ""}
+			${opts._receipt_questions?.length ? `<p><strong>${__("Pflichtangaben klären")}</strong></p>
+				${list(opts._receipt_questions)}` : ""}
+			${manual_reason || opts._warnings?.length ? `<div class="hv-receipt-hints"><p><strong>${__("Hinweise zur KI-Analyse")}</strong></p>
+				${manual_reason ? `<p>${escape(manual_reason)}</p>` : ""}
+				${opts._warnings?.length ? list(opts._warnings) : ""}
+				<p><button type="button" class="btn btn-default btn-sm hv-skip-receipt-hints">
+					${__("Hinweise überspringen und manuell prüfen")}</button></p></div>` : ""}`);
+		notes.find(".hv-skip-receipt-hints").on("click", () => {
+			notes.find(".hv-receipt-hints").hide();
+			if (manual_reason) {
+				manual_receipt_review = true;
+				$("<p>").text(__("Prüfe diesen Bon am Original. Bei der Buchung wird das Original des Sammeluploads hinterlegt."))
+					.appendTo(notes);
+				dialog.get_primary_btn().prop("disabled", false);
+			}
+			dialog.fields_dict.lieferant.$input.trigger("focus");
+		});
+		if (opts._receipt_blocker || manual_reason) dialog.get_primary_btn().prop("disabled", true);
+	}
 
 	if (has_explicit_defaults) {
 		// Lieferant + Datum + Wertstellungsdatum sind bereits als field-default
@@ -737,11 +820,11 @@ hausverwaltung.buchen_cockpit.open_eingangsrechnung_dialog = (opts = {}) => {
 		show_draft_banner(dialog, stored_draft, HV_DRAFT_KEY_PI);
 	}
 
-	if (opts && (opts._confidence || opts._warnings || opts._used_vision)) {
-		apply_extraction_hints(dialog, opts);
+	if (opts && (opts._confidence || opts._warnings || opts._used_vision) && (!opts._receipt || opts._confidence)) {
+		apply_extraction_hints(dialog, opts._receipt ? { ...opts, _warnings: [] } : opts);
 	}
 
-	apply_eingabemodus(dialog);
+	apply_eingabemodus(dialog, { clear_existing: !opts._receipt });
 
 	// Ein Inbox-Vorschlag wird serverseitig exklusiv gesperrt und atomar mit
 	// einer gebuchten PI verknüpft. Ein Draft hätte keinen eindeutigen
@@ -818,12 +901,8 @@ function apply_extraction_hints(dialog, opts) {
 		const lf = dialog.fields_dict.lieferant;
 		if (lf && lf.$wrapper) {
 			const $btn = $(
-				`<button type="button" class="btn btn-xs btn-secondary hv-quick-create-supplier" style="margin-top: 4px;">
-					+ ${__("Lieferant '{0}' anlegen", [
-						frappe.utils.escape_html(opts._lieferant_neu.supplier_name),
-					])}
-				</button>`
-			);
+				'<button type="button" class="btn btn-xs btn-secondary hv-quick-create-supplier" style="margin-top: 4px;"></button>'
+			).text("+ " + __("Lieferant '{0}' anlegen", [opts._lieferant_neu.supplier_name]));
 			lf.$wrapper.find(".hv-quick-create-supplier").remove();
 			lf.$wrapper.append($btn);
 			$btn.on("click", () => open_supplier_quick_create(dialog, opts._lieferant_neu));
@@ -1044,53 +1123,74 @@ function submit_eingangsrechnung(dialog, values, submit_doc = true) {
 	}
 
 	dialog.disable_primary_action();
+	const booking = {
+		lieferant: values.lieferant,
+		rechnungsdatum: values.rechnungsdatum,
+		wertstellungsdatum: values.wertstellungsdatum,
+		rechnungsname: values.rechnungsname,
+		remarks: values.remarks,
+		zahlungsbemerkung: values.zahlungsbemerkung,
+		beleg_brutto_bestaetigt: values.beleg_brutto_bestaetigt,
+		beleg_eur_bestaetigt: values.beleg_eur_bestaetigt,
+		positionen: JSON.stringify(rows),
+		...(values._receipt_manual_review ? { manual_review: true } : {}),
+	};
+	const args = {
+		...booking,
+		zahlungsart: values.zahlungsart,
+		zahlung_sofort: values.zahlung_sofort ? 1 : 0,
+		zahlungskonto: values.zahlungskonto,
+		submit_doc: submit_doc ? 1 : 0,
+		attached_file_url: dialog._hv_attached_file || null,
+		vorschlag_name: dialog._hv_vorschlag_name || null,
+	};
+	const review = dialog._hv_receipt_review;
+	const submit = review
+		? frappe.call({
+			method: `${HV_RECEIPT_ACTION_API}.approve`,
+			args: { name: args.vorschlag_name, source: review.source, binding: review.binding, booking,
+				context: values._receipt_context },
+		}).then(async ({ message }) => {
+			review.binding = message.binding;
+			try {
+				return await hausverwaltung.buchen_cockpit.execute_receipt(args.vorschlag_name, review.binding);
+			} finally {
+				dialog.hide();
+				dialog._hv_after_book();
+			}
+		})
+		: frappe.call({ method: `${HV_COCKPIT_API}.create_purchase_invoice`, args }).then((r) => r.message);
 	hv_after_async(
-		frappe
-			.call({
-				method: `${HV_COCKPIT_API}.create_purchase_invoice`,
-				args: {
-					lieferant: values.lieferant,
-					rechnungsdatum: values.rechnungsdatum,
-					wertstellungsdatum: values.wertstellungsdatum,
-					rechnungsname: values.rechnungsname,
-					remarks: values.remarks,
-					zahlungsart: values.zahlungsart,
-					zahlung_sofort: values.zahlung_sofort ? 1 : 0,
-					zahlungskonto: values.zahlungskonto,
-					zahlungsbemerkung: values.zahlungsbemerkung,
-					positionen: JSON.stringify(rows),
-					submit_doc: submit_doc ? 1 : 0,
-					attached_file_url: dialog._hv_attached_file || null,
-					vorschlag_name: dialog._hv_vorschlag_name || null,
-				},
-			})
-			.then((r) => {
-				const name = r && r.message && r.message.name;
-				if (!name) return;
-				const settlement = r.message.settlement_journal_entry;
+		submit.then((result) => {
+			const name = result?.name;
+			if (!name) return;
+			const settlement = result.settlement_journal_entry;
+			if (!review) {
 				hv_draft_clear(HV_DRAFT_KEY_PI);
 				dialog.hide();
-				frappe.show_alert({
-					message: settlement
-						? __("Ausgabe {0} erstellt, gebucht und über {1} ausgeglichen.", [name, settlement])
-						: submit_doc
-							? __("Ausgabe {0} erstellt und gebucht.", [name])
-							: __("Ausgabe {0} als Entwurf gespeichert.", [name]),
-					indicator: "green",
-				});
-				// Wenn der Dialog aus dem Bulk-Wizard heraus geöffnet wurde:
-				// Callback ausführen (Wizard refresht und springt zum nächsten Eintrag),
-				// nicht aufs PI-Formular wegnavigieren.
-				if (typeof dialog._hv_after_book === "function") {
-					try {
-						dialog._hv_after_book(name);
-					} catch (e) {
-						console.error(e);
-					}
-				} else {
-					frappe.set_route("Form", "Purchase Invoice", name);
+			}
+			frappe.show_alert({
+				message: settlement
+					? __("Ausgabe {0} erstellt, gebucht und über {1} ausgeglichen.", [name, settlement])
+					: submit_doc
+						? __("Ausgabe {0} erstellt und gebucht.", [name])
+						: __("Ausgabe {0} als Entwurf gespeichert.", [name]),
+				indicator: "green",
+			});
+			// Wenn der Dialog aus dem Bulk-Wizard heraus geöffnet wurde:
+			// Callback ausführen (Wizard refresht und springt zum nächsten Eintrag),
+			// nicht aufs PI-Formular wegnavigieren.
+			if (review) return;
+			if (typeof dialog._hv_after_book === "function") {
+				try {
+					dialog._hv_after_book(name);
+				} catch (e) {
+					console.error(e);
 				}
-			}),
+			} else {
+				frappe.set_route("Form", "Purchase Invoice", name);
+			}
+		}),
 		() => dialog.enable_primary_action()
 	);
 }
@@ -1331,7 +1431,7 @@ function submit_mieterrechnung(dialog, values, submit_doc = true) {
 
 hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 	const dialog = new frappe.ui.Dialog({
-		title: __("Sammel-PDF-Upload"),
+		title: __("Rechnungsdateien hochladen"),
 		size: "large",
 		fields: [
 			{
@@ -1340,7 +1440,7 @@ hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 				options: `
 					<p style="margin-bottom: 14px;">
 						${__(
-							"Lade hier einzelne Eingangsrechnungen oder eine große Sammel-PDF hoch. Sie werden im Hintergrund analysiert; danach führt dich ein Wizard durch jeden Vorschlag."
+							"Lade PDFs für die Buchungs-Inbox oder strukturierte E-Rechnungen (CII-XML, ZUGFeRD/Factur-X) zur Prüfung hoch."
 						)}
 					</p>
 				`,
@@ -1392,10 +1492,10 @@ hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 			{
 				fieldtype: "HTML",
 				fieldname: "list",
-				options: `<div class="hv-bulk-uploaded-list" style="margin-top: 10px; font-size: 13px;"></div>`,
+				options: `<div class="hv-structured-uploaded-list"></div><div class="hv-bulk-uploaded-list" style="margin-top: 10px; font-size: 13px;"></div>`,
 			},
 		],
-		primary_action_label: __("Analysieren starten"),
+		primary_action_label: __("PDF-Analyse starten"),
 		primary_action() {
 			if (dialog._hv_pending_splits) {
 				frappe.show_alert({
@@ -1424,20 +1524,12 @@ hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 					.then((r) => {
 						const res = (r && r.message) || {};
 						if (!res.session_id) return;
-						dialog.hide();
-						// KEINE Session-Filterung — sonst verschwinden alle anderen
-						// Vorschläge bis zum manuellen Filter-Wechsel. Die neuen
-						// landen mit Status=Pending und sind automatisch im
-						// Default-"open"-Filter sichtbar.
-						const route = frappe.get_route() || [];
-						if (
-							route[0] === "buchungs_inbox"
-							&& hausverwaltung.buchungs_inbox
-							&& typeof hausverwaltung.buchungs_inbox._refresh === "function"
-						) {
-							hausverwaltung.buchungs_inbox._refresh();
-						} else {
-							frappe.set_route("buchungs_inbox");
+						const queued = new Set(urls);
+						dialog._hv_uploaded_urls = dialog._hv_uploaded_urls.filter((url) => !queued.has(url));
+						render_list();
+						$inbox_link.show();
+						if (frappe.get_route()?.[0] === "buchungs_inbox") {
+							hausverwaltung.buchungs_inbox?._refresh?.();
 						}
 					}),
 				() => dialog.enable_primary_action()
@@ -1447,6 +1539,13 @@ hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 	dialog._hv_uploaded_urls = [];
 	dialog._hv_pending_splits = 0;
 	dialog.show();
+	const structured_files = new Map();
+
+	const $structured = dialog.$body.find(".hv-structured-uploaded-list");
+	const $inbox_link = $("<a>", {
+		href: "/app/buchungs_inbox", target: "_blank", rel: "noopener noreferrer",
+		class: "btn btn-default btn-sm my-1", text: __("Buchungs-Inbox öffnen"),
+	}).hide().appendTo(dialog.$body.find(".hv-bulk-uploaded-list").parent());
 
 	// Frappe FileUploader inline einhängen — Multiple aktiv.
 	const $target = dialog.$body.find(".hv-bulk-uploader-target");
@@ -1462,7 +1561,7 @@ hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 		if (!urls.length) {
 			$list.html(
 				`${pending_html}<div style="color: var(--text-muted, #666);">${__(
-					"Noch keine Einzelrechnung bereit."
+					"Noch kein PDF für die Analyse bereit."
 				)}</div>`
 			);
 			return;
@@ -1483,7 +1582,25 @@ hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 		method: `${HV_COCKPIT_API}.upload_invoice_pdf`,
 		allow_multiple: 1,
 		on_success(file_doc) {
-			if (dialog.get_value("auto_split")) {
+			if (!file_doc || !file_doc.file_url) return;
+			if (file_doc.invoice_format && file_doc.invoice_format !== "pdf") {
+				if (!structured_files.has(file_doc.file_url)) {
+					structured_files.set(file_doc.file_url, file_doc);
+					const $button = $("<button>", {
+						type: "button", class: "btn btn-default btn-sm my-1",
+						text: file_doc.invoice_format === "cii"
+							? __("E-Rechnung prüfen · {0}", [file_doc.file_name])
+							: __("Importhinweis · {0}", [file_doc.file_name]),
+					}).appendTo($structured);
+					$button.on("click", () => open_structured_invoice_preview(file_doc, (name) => {
+						$button.replaceWith($("<a>", {
+							href: `/app/purchase-invoice/${encodeURIComponent(name)}`,
+							target: "_blank", rel: "noopener noreferrer", class: "btn btn-default btn-sm my-1",
+							text: __("Entwurf öffnen · {0}", [name]),
+						}));
+					}));
+				}
+			} else if (dialog.get_value("auto_split")) {
 				split_and_queue_uploaded_pdf(file_doc, dialog, render_list);
 			} else {
 				handle_uploaded_file(file_doc, dialog, render_list);
@@ -1491,6 +1608,104 @@ hausverwaltung.buchen_cockpit.open_bulk_upload_dialog = () => {
 		},
 	});
 };
+
+function open_structured_invoice_preview(file_doc, on_saved) {
+	const file_url = file_doc.file_url;
+	const escape = (value) => frappe.utils.escape_html(String(value ?? ""));
+	const original = `<p><a href="${escape(encodeURI(file_url))}" target="_blank" rel="noopener noreferrer">${__("Privaten Originalbeleg öffnen")}</a></p>`;
+	if (file_doc.format_error) {
+		frappe.msgprint({
+			title: __("Datei manuell erfassen"),
+			message: `<p>${escape(file_doc.format_error)}</p>${original}`,
+			indicator: "orange",
+		});
+		return;
+	}
+	frappe.call({
+		method: `${HV_COCKPIT_API}.preview_structured_invoice`,
+		args: { file_url },
+		freeze: true,
+	}).then(({ message: invoice }) => {
+		const amount = (value) => `${escape(value)} ${escape(invoice.currency)}`;
+		const incoming_tax = invoice.taxes.filter((tax) => Number(tax.amount) !== 0);
+		const fields = [
+			{ fieldtype: "HTML", options: `
+				<p><strong>${escape(invoice.profile)} · ${escape(invoice.number)}</strong><br>
+				${__("Rechnungsdatum")} ${escape(invoice.date)}
+				${invoice.due_date ? ` · ${__("Fällig am")} ${escape(invoice.due_date)}` : ""}</p>
+				<p>${__("Lieferant")} <strong>${escape(invoice.seller)}</strong><br>
+				${__("Rechnungsempfänger")} <strong>${escape(invoice.buyer)}</strong></p>
+				<p>${invoice.is_return ? `<strong>${__("Gutschrift")}</strong> · ` : ""}
+				${__("Netto")} ${amount(invoice.net)} · ${__("Steuer")} ${amount(invoice.tax)} ·
+				<strong>${__("Brutto")} ${amount(invoice.gross)}</strong></p>
+				<ul>${invoice.taxes.map((tax) => `<li>${escape(tax.rate)} % (${escape(tax.category)}) ·
+					${__("Bemessungsgrundlage")} ${amount(tax.basis)} · ${__("Steuer")} ${amount(tax.amount)}
+					${tax.exemption ? ` · ${escape(tax.exemption)}` : ""}</li>`).join("")}</ul>
+				${original}
+				${invoice.warnings.length ? `<details><summary>${__("Validierungshinweise")}</summary>
+					<ul>${invoice.warnings.map((warning) => `<li>${escape(warning)}</li>`).join("")}</ul></details>` : ""}
+			` },
+			{ fieldtype: "Link", fieldname: "supplier", label: __("Lieferant in ERPNext"), options: "Supplier", default: invoice.supplier, reqd: 1 },
+			{ fieldtype: "Link", fieldname: "company", label: __("Firma in ERPNext"), options: "Company", default: invoice.company, reqd: 1 },
+		];
+		const position_fields = (line, index) => [
+			{ fieldtype: "Section Break" },
+			{ fieldtype: "HTML", options: `<p><strong>${index + 1}. ${escape(line.name)}</strong><br>
+				${line.description ? `${escape(line.description)}<br>` : ""}
+				${escape(line.quantity)} ${escape(line.unit)} · ${__("Netto")} ${amount(line.net)} · ${escape(line.tax_rate)} %</p>` },
+			{ fieldtype: "Link", fieldname: `kostenstelle_${index}`, label: __("Objekt-Kostenstelle"), options: "Cost Center", reqd: 1,
+				get_query: () => ({ query: `${HV_COCKPIT_API}.toplevel_kostenstelle_query`, filters: { company: dialog.get_value("company") } }) },
+			{ fieldtype: "Link", fieldname: `wohnung_${index}`, label: __("Wohnung"), options: "Wohnung" },
+			{ fieldtype: "Column Break" },
+			{ fieldtype: "Select", fieldname: `typ_${index}`, label: __("Umlagefähigkeit"), options: ["", __("Umlegbar"), __("Nicht umlegbar")], reqd: 1 },
+			{ fieldtype: "Link", fieldname: `umlegbar_${index}`, label: __("Betriebskostenart"), options: "Betriebskostenart",
+				depends_on: `eval:doc.typ_${index} === ${JSON.stringify(__("Umlegbar"))}` },
+			{ fieldtype: "Link", fieldname: `nicht_umlegbar_${index}`, label: __("Nicht umlagefähige Kostenart"), options: "Kostenart nicht umlagefaehig",
+				depends_on: `eval:doc.typ_${index} === ${JSON.stringify(__("Nicht umlegbar"))}` },
+		];
+		fields.push(...invoice.lines.flatMap(position_fields));
+		if (incoming_tax.length) fields.push({ fieldtype: "Section Break", label: __("Vorsteuer") });
+		incoming_tax.forEach((tax, index) => fields.push({
+			fieldtype: "Link", fieldname: `tax_${index}`, label: `${__("Steuerkonto")} · ${tax.rate} % (${tax.amount} ${invoice.currency})`,
+			options: "Account", reqd: 1,
+			get_query: () => ({ filters: { company: dialog.get_value("company"), is_group: 0, disabled: 0, account_type: "Tax" } }),
+		}));
+
+		const dialog = new frappe.ui.Dialog({
+			title: __("E-Rechnung prüfen"),
+			size: "large",
+			fields,
+			primary_action_label: __("Eingangsrechnung als Entwurf speichern"),
+			primary_action(values) {
+				const positionen = invoice.lines.map((_, index) => {
+					const allocatable = values[`typ_${index}`] === __("Umlegbar");
+					return {
+						umlagefaehig: allocatable ? "Betriebskostenart" : "Kostenart nicht umlagefaehig",
+						kostenart: values[`${allocatable ? "umlegbar" : "nicht_umlegbar"}_${index}`],
+						kostenstelle: values[`kostenstelle_${index}`],
+						wohnung: values[`wohnung_${index}`],
+					};
+				});
+				dialog.disable_primary_action();
+				hv_after_async(frappe.call({
+					method: `${HV_COCKPIT_API}.create_structured_invoice`,
+					args: {
+						file_url, digest: invoice.digest, company: values.company, supplier: values.supplier,
+						positionen: JSON.stringify(positionen),
+						tax_accounts: JSON.stringify(incoming_tax.map((_, index) => values[`tax_${index}`])),
+					},
+					freeze: true,
+				}).then(({ message }) => {
+					dialog.hide();
+					on_saved(message.name);
+				}), () => dialog.enable_primary_action());
+			},
+		});
+		dialog.show();
+	}).catch(() => {
+		// Frappe shows the server's validation error. The upload stays selectable.
+	});
+}
 
 function split_and_queue_uploaded_pdf(file_doc, parent_dialog, render_list_fn) {
 	if (!file_doc || !file_doc.file_url) return;
@@ -1925,11 +2140,11 @@ hausverwaltung.buchen_cockpit.mount = ($container) => {
 				</div>
 				<div class="hv-cockpit-tile" data-action="bulk">
 					<div class="hv-cockpit-tile-title">
-						<i class="fa fa-files-o"></i> ${__("PDF-Upload")}
+						<i class="fa fa-files-o"></i> ${__("Rechnungsdateien hochladen")}
 					</div>
 					<div class="hv-cockpit-tile-desc">
 						${__(
-							"Eine oder mehrere PDFs hochladen — landen in der Buchungs-Inbox mit LLM-Vorschlägen für Lieferant, Positionen und Kostenarten."
+							"PDFs für die Buchungs-Inbox oder E-Rechnungen als geprüften Entwurf importieren."
 						)}
 					</div>
 				</div>

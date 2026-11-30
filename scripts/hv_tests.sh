@@ -6,6 +6,7 @@
 # und entfernt sie danach wieder.
 #
 #   quick   Smoke-Test Mietvertrag (Standard, auch vor jedem Agenten-Push)
+#           HV_TEST_MODULE und HV_TEST_FRAPPE_SPEC prüfen gezielt auf derselben Site.
 #   python  alle Python-Tests der App und unter tests/
 #   e2e     JavaScript- und Browsertests: KI-Vorschläge, Node, Vitest, Playwright
 #   all     python und e2e
@@ -142,6 +143,54 @@ proposals_readonly() {
     _ "$site" "$container_auth"
 }
 
+bank_proposals_site() {
+  in_backend bash -c 'cd sites && ../env/bin/python ../apps/hausverwaltung/tests/bank_proposals_bootstrap.py --site "$1"' \
+    _ "$site" | tail -1 >"$tools/bank-proposals-fixture.json" || return
+  in_backend sh -c 'umask 077 && cat >"$1"' _ "$container_auth.bank" <"$tools/bank-proposals-fixture.json" || return
+  in_backend bash -c \
+    'cd sites && ../env/bin/python ../apps/hausverwaltung/tests/bank_proposals_site.py --site "$1" --auth-file "$2" --fixture-file "$2.bank"' \
+    _ "$site" "$container_auth"
+}
+
+process_proposals_site() {
+  bench set-config --parse hv_process_proposals_synthetic_enabled True || return
+  bench set-config --parse hv_proposals_synthetic_enabled True || return
+  mkdir -p -- "$tools"
+  in_backend bash -c 'cd sites && ../env/bin/python ../apps/hausverwaltung/tests/process_proposals_bootstrap.py "$1"' \
+    _ "$site" <"$auth_file" >"$tools/process-proposals-fixture.json" || return
+  in_backend sh -c 'umask 077 && cat >"$1"' _ "$container_auth.process-fixture" <"$tools/process-proposals-fixture.json" || return
+  in_backend sh -c 'kill -HUP 1' || return
+  local attempt
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    if curl --disable --noproxy '*' --fail --silent --max-time 2 "$base_url/api/method/ping" | grep -q pong; then
+      break
+    fi
+    sleep 1
+  done
+  (( attempt <= 30 ))
+}
+
+process_proposals_http() {
+  [[ -s "$tools/process-proposals-fixture.json" ]] || { echo 'Synthetische Prozess-Fixture fehlt.'; return 3; }
+  python3 "$repo/tests/process_proposals_http.py" "$base_url" "$auth_file" "$tools/process-proposals-fixture.json"
+}
+
+process_proposals_transaction() {
+  in_backend bash -c 'cd sites && ../env/bin/python ../apps/hausverwaltung/tests/process_proposals_transaction.py "$1" "$2" "$2.process-fixture"' \
+    _ "$site" "$container_auth"
+}
+
+process_proposals_playwright() {
+  [[ -s "$tools/pw-py" && -s "$tools/chromium" ]] || { echo 'Playwright für Python fehlt (Schritt proposals-deps).'; return 3; }
+  python3 "$repo/tests/process_proposals_playwright.py" "$base_url" "$auth_file" "$tools/process-proposals-fixture.json" \
+    "$(<"$tools/pw-py")" "$(<"$tools/chromium")"
+}
+
+bank_proposals_playwright() {
+  python3 "$repo/tests/bank_proposals_playwright.py" "$base_url" "$auth_file" "$tools/bank-proposals-fixture.json" \
+    "$(<"$tools/pw-py")" "$(<"$tools/chromium")"
+}
+
 proposals_playwright() {
   # Der Test wechselt das Theme wie ein Nutzer über den Einstellungsdialog, den erst neuere
   # Frappe-Versionen haben (Produktion 16.55). Ältere Dev-/CI-Images überspringen ihn sichtbar.
@@ -188,6 +237,10 @@ bankimport_playwright_mock() {
 e2e_site() {
   # Die Vorschlagsfunktion ist nur auf ausdrücklich freigeschalteten synthetischen Sites aktiv.
   bench set-config --parse hv_proposals_synthetic_enabled True || return
+  bench set-config --parse hv_receipt_pilot 1 || return
+  bench set-config --parse hv_receipt_batch 1 || return
+  bench set-config hv_receipt_paperclip_web_url https://paperclip.invalid || return
+  bench set-config hv_receipt_paperclip_company_prefix HVTEST || return
   # Web-Worker halten site_config.json bis zu 60 s im Speicher (frappe.config, site_cache).
   # Gunicorn (PID 1 im Backend) lädt seine Worker neu, damit alle Requests die Schalter sehen.
   in_backend sh -c 'kill -HUP 1' || return
@@ -202,10 +255,12 @@ e2e_site() {
 }
 
 frappe_playwright() {
+  local specs=()
+  [[ -z ${HV_TEST_FRAPPE_SPEC:-} ]] || specs+=("${HV_TEST_FRAPPE_SPEC}")
   (cd "$repo/HV_Bankimport/src_react" &&
     CI=1 DOCKER_CONTEXT=$context FRAPPE_BASE_URL=$base_url FRAPPE_SITE=$site \
     FRAPPE_BACKEND_CONTAINER=$backend FRAPPE_USER=Administrator FRAPPE_PASSWORD=$admin_password \
-    npx playwright test -c playwright.frappe.config.js --output "$report/playwright-frappe")
+    npx playwright test -c playwright.frappe.config.js --output "$report/playwright-frappe" -- "${specs[@]}")
 }
 
 # ---------------------------------------------------------------------------- Ablauf
@@ -219,6 +274,23 @@ case "$stage" in
   quick)
     # HV_TEST_MODULE wählt für Fehlersuche ein anderes einzelnes Testmodul.
     step python-module python_module "${HV_TEST_MODULE:-hausverwaltung.hausverwaltung.doctype.mietvertrag.test_mietvertrag}"
+    if [[ ${HV_TEST_PROCESS_PROPOSALS:-0} == 1 ]]; then
+      step proposals-bootstrap proposals_bootstrap
+      step process-proposals-site process_proposals_site
+      step process-proposals-http process_proposals_http
+      step process-proposals-transaction process_proposals_transaction
+      if [[ ${HV_TEST_PROCESS_PROPOSALS_BROWSER:-0} == 1 ]]; then
+        use_node
+        step bankimport-deps bankimport_deps
+        step proposals-deps proposals_deps
+        step process-proposals-playwright process_proposals_playwright
+      fi
+    fi
+    if [[ -n ${HV_TEST_FRAPPE_SPEC:-} ]]; then
+      use_node
+      step bankimport-deps bankimport_deps
+      step frappe-playwright frappe_playwright
+    fi
     error_log
     ;;
   python|all)
@@ -234,11 +306,17 @@ case "$stage" in
     step proposals-bootstrap proposals_bootstrap
     step proposals-http proposals_http
     step proposals-readonly proposals_readonly
+    step bank-proposals-site bank_proposals_site
+    step bank-proposals-playwright bank_proposals_playwright
     step proposals-playwright proposals_playwright
     step node-unit node_unit_tests
     step bankimport-vitest bankimport_vitest
     step bankimport-playwright bankimport_playwright_mock
     step frappe-playwright frappe_playwright
+    step process-proposals-site process_proposals_site
+    step process-proposals-http process_proposals_http
+    step process-proposals-transaction process_proposals_transaction
+    step process-proposals-playwright process_proposals_playwright
     error_log
     ;;
 esac
