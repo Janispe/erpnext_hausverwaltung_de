@@ -5,7 +5,7 @@ from pathlib import Path
 import posixpath
 
 import frappe
-from frappe import safe_eval
+from frappe import _, safe_eval
 from frappe.model.document import Document
 
 try:
@@ -144,10 +144,17 @@ class Mietvertragsbuilder(Document):
 			html_parts.append(block.text_html or "")
 			paragraph += 1
 
-			if block.link_auty:
-				resolved = _resolve_attachment(block.link_auty)
-				if resolved:
-					attachments.append(resolved)
+			link_value = (getattr(block, "link_auty", None) or "").strip()
+			if link_value:
+				resolved = _resolve_attachment(link_value)
+				if not resolved:
+					block_label = (getattr(block, "name1", None) or "").strip() or f"§{paragraph - 1}"
+					frappe.throw(
+						_("Anlage für Baustein '{0}' ({1}) konnte nicht geladen werden.").format(
+							block_label, link_value
+						)
+					)
+				attachments.append(resolved)
 
 		return "\n".join(html_parts), attachments
 
@@ -158,9 +165,15 @@ class Mietvertragsbuilder(Document):
 
 	@frappe.whitelist()
 	def generiere_mietvertrag_pdf(self) -> str:
-		"""Builds the contract PDF including numbered attachments."""
-		self.check_permission("write")
-		html, attachment_specs = self._build_html_and_attachment_specs()
+		"""Builds the contract PDF from the saved canonical builder including attachments."""
+		docname = (getattr(self, "name", None) or "").strip()
+		is_new_fn = getattr(self, "is_new", None)
+		if not docname or (callable(is_new_fn) and is_new_fn()):
+			frappe.throw(_("Bitte den Mietvertragsbuilder zuerst speichern."))
+
+		canonical_doc = frappe.get_doc("Mietvertragsbuilder", docname)
+		canonical_doc.check_permission("write")
+		html, attachment_specs = canonical_doc._build_html_and_attachment_specs()
 
 		writer = PdfWriter()
 		_append_pdf_bytes(writer, _render_html_to_pdf_bytes(html))
@@ -175,18 +188,17 @@ class Mietvertragsbuilder(Document):
 		output = BytesIO()
 		writer.write(output)
 
-		is_private_output = 1 if has_private else 0
 		file_payload = {
 			"doctype": "File",
-			"file_name": f"{self.name}_vertrag.pdf",
+			"file_name": f"{canonical_doc.name}_vertrag.pdf",
 			"content": output.getvalue(),
-			"is_private": is_private_output,
+			"is_private": 1,
 		}
-		if not is_private_output:
+		if not has_private:
 			# Do not attach private-annex exports to the builder doc, otherwise any
 			# user with read access to Mietvertragsbuilder could download them.
 			file_payload["attached_to_doctype"] = "Mietvertragsbuilder"
-			file_payload["attached_to_name"] = self.name
+			file_payload["attached_to_name"] = canonical_doc.name
 
 		file_doc = frappe.get_doc(file_payload).insert()
 
