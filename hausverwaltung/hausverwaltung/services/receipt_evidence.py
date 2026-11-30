@@ -5,6 +5,7 @@ import json
 import uuid
 
 import frappe
+from frappe.utils import cint
 
 from hausverwaltung.hausverwaltung.agent_tools import accounting_evidence
 from hausverwaltung.hausverwaltung.services import receipt_pilot as pilot
@@ -42,6 +43,11 @@ def _case(step):
 	job, scope = batch._agent_job()
 	if not job or job.status != "Running":
 		raise frappe.PermissionError("Kein laufender Bon-Auftrag für den Kontierungsvergleich.")
+	if cint(frappe.conf.get("hv_receipt_codex")):
+		if type(step) is not int or step != 0 or job.codex_run_id != scope["run_id"]:
+			raise frappe.PermissionError("Ungültiger Codex-Kontierungsvergleich.")
+		upload_doc, proposal = batch._codex_target(job)
+		return job, proposal or upload_doc, scope["run_id"]
 	upload_doc, proposal = batch._active_target(job)
 	cases, results = batch._queue_state(job)
 	if not upload_doc or type(step) is not int or not cases or step != len(results) + 1:

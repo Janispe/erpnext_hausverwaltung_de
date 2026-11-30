@@ -13,7 +13,7 @@ import frappe
 from frappe.client import get as read_doc
 from frappe.core.doctype.file.utils import find_file_by_url
 from frappe.tests import IntegrationTestCase
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, PngImagePlugin
 
 from hausverwaltung.hausverwaltung.agent_tools import accounting_evidence, proposal_tools
 from hausverwaltung.hausverwaltung.services import bulk_extraction
@@ -67,10 +67,15 @@ class TestReceiptBatch(IntegrationTestCase):
 			"positionen": [{"beschreibung": "Testposition", "betrag": amount, "kostenart": "1"}],
 		}
 
-	def scope(self, name):
+	def scope(self, name, *, run_created=None):
 		# The run lookup itself has a separate provider-bound test below.
-		scope = {"issue_id": str(uuid.uuid4()), "run_id": str(uuid.uuid4())}
-		return patch.object(batch, "_agent_job", side_effect=lambda: (frappe.get_doc(batch.JOB, name), scope))
+		scope = {"issue_id": str(uuid.uuid4()), "run_id": str(uuid.uuid4()),
+			"run_created": run_created or frappe.utils.now_datetime().isoformat()}
+		return patch.object(batch, "_agent_job", side_effect=lambda: (frappe.get_doc(batch.JOB, name, for_update=True), scope))
+
+	def codex_save(self, key, task, regions, raw, *, content=None, extension="png", **evidence):
+		return batch.codex_save_receipt(key, task["original"]["digest"], regions, raw,
+			{"format": extension, "content": base64.b64encode(content or self.fixture()).decode()}, **evidence)
 
 	def submit(self, task, raw, forged=False, shortlist=None):
 		if task["step"] == 0:
@@ -202,24 +207,154 @@ class TestReceiptBatch(IntegrationTestCase):
 		self.assertTrue(find_file_by_url(upload.file_url))
 		self.assertTrue(find_file_by_url(proposal.file_url))
 
-	def test_codex_next_step_receives_only_assigned_original(self):
-		content = self.fixture(is_pdf=True)
+	def test_codex_assignment_saves_unchanged_worker_attachment_without_erpnext_rendering(self):
+		with io.BytesIO() as stream:
+			from reportlab.pdfgen.canvas import Canvas
+
+			pdf = Canvas(stream)
+			for page in range(1, 21):
+				pdf.drawString(20, 50, f"Synthetic {page}")
+				pdf.showPage()
+			pdf.save()
+			content = stream.getvalue()
 		name = self.upload(content, is_pdf=True)
-		with self.scope(name):
-			with self.assertRaises(frappe.PermissionError):
-				batch.codex_next_step()
-			with patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
-				task = batch.codex_next_step()["task"]
-				self.assertEqual(task["step"], 0)
-				self.assertEqual(task["original"]["extension"], "pdf")
+		old = self.scope(name, run_created="2026-01-01T00:00:00.000000+00:00")
+		new = self.scope(name, run_created="2026-01-01T00:00:01.000000+00:00")
+		regions = [[20, 0, 0, 500, 1000]]
+		raw = self.raw_analysis(12.50)
+		with io.BytesIO() as stream:
+			metadata = PngImagePlugin.PngInfo()
+			metadata.add_text("Worker", "Synthetic exact byte marker")
+			Image.new("RGB", (64, 128), "navy").save(stream, "PNG", pnginfo=metadata)
+			attachment = stream.getvalue()
+		with old, self.assertRaises(frappe.PermissionError):
+			batch.codex_assignment()
+		with (
+			patch.dict(frappe.conf, {"hv_receipt_codex": 1}),
+			patch.object(batch, "_pages", side_effect=AssertionError("ERPNext render")),
+			patch.object(batch, "_verified_crops", side_effect=AssertionError("ERPNext pixel check")),
+			patch.object(batch, "_attachment_bytes", side_effect=AssertionError("ERPNext encoding")),
+			patch.object(batch, "pdf_page_count", side_effect=AssertionError("Re-parse original")),
+			patch.object(receipt_supplier, "prepare", side_effect=AssertionError("Automatic supplier proposal")),
+		):
+			with old:
+				task = batch.codex_assignment()["task"]
+				self.assertEqual(task["upload_note"], "Synthetisch vorgestreckt")
+				self.assertEqual(task["page_count"], 20)
 				self.assertEqual(base64.b64decode(task["original"]["content"]), content)
 				self.assertNotIn("pages", task)
-				digest = hashlib.sha256(content).hexdigest()
-				self.assertEqual(batch.codex_next_step(original_digest=digest)["task"]["original"],
-					{"extension": "pdf", "digest": digest})
-				self.assertIn("content", batch.codex_next_step(original_digest="previous-file")["task"]["original"])
-				with self.assertRaises(frappe.PermissionError):
-					batch.next_step()
+				attempt = receipt_evidence.start(0, raw["haendler"])["attempt"]
+				receipt_evidence.tools(0, "tools/call", {"name": "lookup_supplier", "arguments": {}}, attempt)
+				receipt_evidence.tools(0, "tools/call", {"name": "list_allowed_accounts", "arguments": {}}, attempt)
+				checked = receipt_evidence.tools(0, "tools/call", {
+					"name": "verify_shortlist", "arguments": {"shortlist": []},
+				}, attempt)["structuredContent"]
+				with patch.object(batch, "_original", side_effect=AssertionError("Re-read original")):
+					first = self.codex_save("p20-left", task, regions, raw, content=attachment,
+						evidence_attempt=attempt, evidence_digest=checked["digest"])
+					self.assertEqual(self.codex_save("p20-left", task, regions, raw, content=attachment), first)
+					self.assertEqual(batch.codex_fail()["status"], "AnalysisError")
+			with new:
+				resumed = batch.codex_assignment()["task"]
+				self.assertEqual(resumed["saved_receipts"], [{
+					"receipt_id": first["receipt_id"], "receipt_key": "p20-left", "regions": regions,
+					"supplier_requested": False,
+				}])
+			with old:
+				for operation in (
+					batch.codex_assignment, batch.codex_fail, lambda: receipt_evidence.start(0, raw["haendler"]),
+					lambda: self.codex_save("p20-old", task, [[20, 505, 0, 1000, 1000]], raw),
+					lambda: batch.codex_complete(list(range(1, 20))),
+				):
+					with self.assertRaises(frappe.PermissionError):
+						operation()
+			with new, patch.object(batch, "_original", side_effect=AssertionError("Re-read original")):
+				conflict = self.codex_save("p20-shifted", resumed, [[20, 10, 0, 510, 1000]], raw)
+				self.assertEqual(conflict["status"], "ReceiptConflict")
+				self.assertEqual(conflict["receipt_id"], first["receipt_id"])
+				partial_overlap = self.codex_save("p20-overlap", resumed, [[20, 495, 0, 1000, 1000]], raw)
+				self.assertEqual(partial_overlap["status"], "ReceiptConflict")
+				self.assertEqual(partial_overlap["receipt_id"], first["receipt_id"])
+				self.assertEqual(frappe.db.count(batch.pilot.PROPOSAL, {"receipt_upload": name}), 1)
+				bon = frappe.get_doc(batch.pilot.PROPOSAL, first["receipt_id"])
+				self.assertIsNone(batch.booking_blocker(bon, frappe.get_doc(batch.JOB, name)))
+				with self.assertRaises(ValueError):
+					batch.codex_complete([])
+				second = self.codex_save("p20-right", resumed, [[20, 510, 0, 1000, 1000]], raw)
+				self.assertNotEqual(second["receipt_id"], first["receipt_id"])
+				self.assertEqual(batch.codex_complete(list(range(1, 20)))["status"], "Questions")
+		bon = frappe.get_doc(batch.pilot.PROPOSAL, first["receipt_id"])
+		self.assertEqual(bon.receipt_upload, name)
+		analysis = json.loads(bon.extracted_data)["analysis"]
+		_, stored = batch.private_attachment(bon, analysis["crop_url"], analysis["crop_digest"])
+		self.assertEqual(stored, attachment)
+		self.assertEqual(frappe.db.count(batch.pilot.PROPOSAL, {"receipt_upload": name}), 2)
+		self.assertEqual(json.loads(frappe.db.get_value(batch.JOB, name, "checked_empty_pages")), list(range(1, 20)))
+
+	def test_legacy_submit_cannot_supersede_open_codex_revision(self):
+		upload = self.upload(self.fixture())
+		regions = [[1, 0, 0, 1000, 1000]]
+		raw = self.raw_analysis(12.50)
+		with patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
+			with self.scope(upload):
+				first = self.codex_save("photo", batch.codex_assignment()["task"], regions, raw)
+				batch.codex_complete([])
+			bon = first["receipt_id"]
+			revision = batch.revise(bon, str(uuid.uuid4()), upload, "Testkorrektur")["name"]
+			older = self.scope(revision, run_created="2026-01-01T00:00:00.000000+00:00")
+			current = self.scope(revision, run_created="2026-01-01T00:00:01.000000+00:00")
+			with older:
+				batch.codex_assignment()
+			with current:
+				task = batch.codex_assignment()["task"]
+				self.assertEqual(self.codex_save("photo-revised", task, regions, raw)["receipt_id"], bon)
+			with older, self.assertRaises(frappe.PermissionError):
+				batch.submit_step(0)
+			self.assertEqual(frappe.db.get_value(batch.JOB, revision, "status"), "Running")
+			with current:
+				self.assertEqual(batch.codex_complete([])["status"], "Questions")
+
+	def test_no_receipts_finishes_with_manual_review_request_at_upload(self):
+		upload = self.upload(self.fixture(is_pdf=True), is_pdf=True)
+		with self.scope(upload), patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
+			batch.codex_assignment()
+			self.assertEqual(batch.codex_complete([1, 2, 3])["status"], "Questions")
+			row = next(row for row in batch.list_uploads() if row["name"] == upload)
+			self.assertTrue(frappe.db.get_value(batch.UPLOAD, upload, "file_url"))
+			job, = row["jobs"]
+			self.assertIn("Bitte das private Original manuell prüfen", job["error"])
+			self.assertEqual(job["processed"], 0)
+
+	def test_saved_codex_revision_closes_after_manual_booking(self):
+		regions = [[1, 0, 0, 1000, 1000]]
+		raw = self.raw_analysis(12.50)
+		with patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
+			for finish in (lambda: batch.codex_complete([]), batch.codex_fail, batch.codex_assignment):
+				with self.subTest(finish=finish):
+					upload = self.upload(self.fixture())
+					with self.scope(upload):
+						first = self.codex_save("photo", batch.codex_assignment()["task"], regions, raw)
+						batch.codex_complete([])
+					bon = first["receipt_id"]
+					revision = batch.revise(bon, str(uuid.uuid4()), upload, "Testkorrektur")["name"]
+					with self.scope(revision):
+						task = batch.codex_assignment()["task"]
+						self.assertEqual(self.codex_save("photo-revised", task, regions, raw)["receipt_id"], bon)
+						job = frappe.get_doc(batch.JOB, revision)
+						proposal = frappe.get_doc(batch.pilot.PROPOSAL, bon)
+						self.assertIsNone(batch.booking_blocker(proposal, job))
+						# Insert the state that a successful manual booking commits.
+						proposal.db_set({"status": "Booked", "linked_purchase_invoice": "SYNTHETIC-INVOICE"})
+						saved_file = proposal.file_url
+						saved_results = job.results
+						self.assertEqual(finish()["status"], "Done")
+						job.reload()
+						proposal.reload()
+						self.assertEqual(job.status, "Done")
+						self.assertEqual(job.results, saved_results)
+						self.assertEqual(proposal.status, "Booked")
+						self.assertEqual(proposal.linked_purchase_invoice, "SYNTHETIC-INVOICE")
+						self.assertEqual(proposal.file_url, saved_file)
 
 	def test_pdf_pages_and_overlaps_are_checked(self):
 		name = self.upload(self.fixture(is_pdf=True), is_pdf=True)
@@ -279,8 +414,8 @@ class TestReceiptBatch(IntegrationTestCase):
 			for page in range(20, 0, -1)
 			for left, right in ((0, 330), (330, 660), (660, 1000))
 		]
-		with self.scope(name), patch.dict(frappe.conf, {"hv_receipt_codex": 1}):
-			batch.codex_next_step()
+		with self.scope(name):
+			batch.next_step()
 			self.assertEqual(batch.submit_step(0, {"bons": bons, "leere_seiten": []})["status"], "Running")
 		self.assertEqual(frappe.db.get_value(batch.JOB, name, "total_receipts"), 60)
 		with self.assertRaises(ValueError):
@@ -303,10 +438,10 @@ class TestReceiptBatch(IntegrationTestCase):
 			self.assertEqual(frappe.db.count(batch.JOB, {"upload": upload, "is_upload_question": 1}), 1)
 
 			with self.scope(first_id):
-				task = batch.codex_next_step()["task"]
+				task = batch.codex_assignment()["task"]
 				self.assertEqual(task["mode"], batch.UPLOAD_QUESTION_MODE)
-				self.assertEqual(task["context"]["rueckfrage"], question)
-				self.assertEqual(task["context"]["verlauf"], [])
+				self.assertEqual(task["rueckfrage"], question)
+				self.assertEqual(task["verlauf"], [])
 				self.assertEqual(task["original"]["extension"], "pdf")
 				self.assertEqual(batch.codex_catalogue(), [])
 				with self.assertRaises(frappe.ValidationError):
@@ -314,18 +449,18 @@ class TestReceiptBatch(IntegrationTestCase):
 			with self.scope(first_id):
 				with self.assertRaises(frappe.PermissionError):
 					batch.submit_step(0, answer="Antwort aus einem alten Lauf")
-				batch.codex_next_step()
+				batch.codex_assignment()
 				self.assertEqual(batch.submit_step(0, answer="Ein Bon setzt sich auf Seite 2 fort.")["status"], "Answered")
 				self.assertEqual(batch.submit_step(0, answer="Darf die Antwort nicht ersetzen")["status"], "Answered")
 			second_id = batch.ask_upload_question(upload, str(uuid.uuid4()), "Und auf Seite 3?")["name"]
 			with self.scope(second_id):
-				self.assertEqual(batch.codex_next_step()["task"]["context"]["verlauf"], [{
+				self.assertEqual(batch.codex_assignment()["task"]["verlauf"], [{
 					"question": question, "answer": "Ein Bon setzt sich auf Seite 2 fort.",
 				}])
 				self.assertEqual(batch.submit_step(0, failed=True)["status"], "AnalysisError")
 			other_id = batch.ask_upload_question(other_upload, str(uuid.uuid4()), "Was ist hier zu sehen?")["name"]
 			with self.scope(other_id):
-				self.assertEqual(batch.codex_next_step()["task"]["context"]["verlauf"], [])
+				self.assertEqual(batch.codex_assignment()["task"]["verlauf"], [])
 			record = next(row for row in batch.list_uploads() if row.name == upload)
 			self.assertTrue(record.can_ask)
 			saved = next(job for job in record.jobs if job["name"] == first_id)
@@ -494,12 +629,13 @@ class TestReceiptBatch(IntegrationTestCase):
 		claims = {"sub": agent, "company_id": company, "run_id": run}
 		token = "header." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".signature"
 		identity = {"id": agent, "companyId": company}
-		record = {"agentId": agent, "companyId": company, "status": "running", "contextSnapshot": {"issueId": issue}}
+		record = {"agentId": agent, "companyId": company, "status": "running",
+			"createdAt": "2026-01-01T12:00:00.000Z", "contextSnapshot": {"issueId": issue}}
 		with (
 			patch.dict(frappe.conf, {"hv_receipt_paperclip_agent": agent}),
 			patch.object(batch, "_paperclip_get", side_effect=[identity, record]) as api,
 		):
-			self.assertEqual(batch._run_scope(token), (issue, run))
+			self.assertEqual(batch._run_scope(token), (issue, run, "2026-01-01T12:00:00.000000+00:00"))
 			self.assertEqual(api.call_args_list[1].args, (f"/api/heartbeat-runs/{run}", token))
 		with (
 			patch.dict(frappe.conf, {"hv_receipt_paperclip_agent": agent}),
@@ -555,12 +691,17 @@ class TestReceiptBatch(IntegrationTestCase):
 			self.assertFalse(frappe.has_permission("Supplier", "create"))
 			for job_id, cases, names in ((first, inventory, merchants), (repeated, one_receipt, [unknown])):
 				with self.scope(job_id):
-					self.submit(batch._next_step()["task"], cases)
-					for merchant in names:
-						task = batch._next_step()["task"]
-						self.submit(task, self.raw_analysis(12.50) | {"haendler": merchant})
-						batch.submit_step(task["step"])
-					self.assertEqual(batch._next_step()["status"], receipt_supplier.WAITING)
+					task = batch.codex_assignment()["task"]
+					for index, (case, merchant) in enumerate(zip(cases["bons"], names, strict=True)):
+						attempt = receipt_evidence.start(0, merchant)["attempt"]
+						checked = receipt_evidence.tools(0, "tools/call", {"name": "verify_shortlist",
+							"arguments": {"shortlist": []}}, attempt)["structuredContent"]
+						result = self.codex_save(f"receipt-{index}", task, case["ausschnitte"],
+							self.raw_analysis(12.50) | {"haendler": merchant},
+							evidence_attempt=attempt, evidence_digest=checked["digest"])
+						self.assertFalse(result["supplier_requested"])
+						batch.codex_suggest_supplier(result["receipt_id"])
+					self.assertEqual(batch.codex_complete([])["status"], receipt_supplier.WAITING)
 			results = json.loads(frappe.db.get_value(batch.JOB, first, "results"))
 			known_bon, unknown_bon, rejected_bon, ambiguous_bon, changed_bon = results
 			self.assertEqual(known_bon["comparison"]["supplier"]["name"], known)
@@ -614,7 +755,7 @@ class TestReceiptBatch(IntegrationTestCase):
 				supplier_id = engine.execute(bind(accepted))["result"]["id"]
 			frappe.set_user(agent)
 			with self.scope(first):
-				self.assertEqual(batch._next_step()["status"], "Questions")
+				self.assertEqual(batch.codex_assignment()["status"], "Questions")
 			frappe.set_user("Administrator")
 			full = bulk_extraction.get_vorschlag_full(unknown_bon["proposal"])
 			self.assertEqual(full["data"]["fields"]["lieferant"], supplier_id)

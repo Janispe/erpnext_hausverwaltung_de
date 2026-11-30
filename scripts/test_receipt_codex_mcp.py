@@ -5,11 +5,12 @@ import hashlib
 import io
 import json
 import unittest
-from unittest.mock import Mock, patch
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock
 
 from PIL import Image
-
-from hausverwaltung.receipt_media import render_pages
+from reportlab.pdfgen.canvas import Canvas
 from paperclip_codex_receipts import command_for, public_event
 from receipt_codex_mcp import ReceiptJob
 
@@ -23,104 +24,83 @@ class TestReceiptCodexMcp(unittest.TestCase):
 		self.paperclip = Mock()
 		self.erp.request.return_value = ({"message": [{"name": name} for name in TOOLS]}, {})
 		self.paperclip.request.return_value = ({"status": "todo"}, {})
-		self.job = ReceiptJob(self.erp, self.paperclip, "test-token", "assigned-agent")
+		directory = TemporaryDirectory()
+		self.addCleanup(directory.cleanup)
+		self.job = ReceiptJob(self.erp, self.paperclip, "test-token", "assigned-agent", directory.name)
 
-	def stage(self, step, **additional_task_fields):
-		with io.BytesIO() as output:
-			Image.new("RGB", (40, 24), "red").save(output, "PNG")
-			content = base64.b64encode(output.getvalue()).decode()
+	def assign(self, content, extension, count, **fields):
 		self.erp.request.return_value = ({"message": SCOPE | {
 			"status": "Running", "task": {
-				"step": step, "page_limit": 5, "original": {"extension": "png", "content": content},
-				"regions": [[1, 500, 0, 1000, 1000]], "system": "Synthetic", "context": {"upload_notiz": "Notiz"},
-				"accounting_context": {}, **additional_task_fields,
+				"original": {"extension": extension, "content": base64.b64encode(content).decode(),
+					"digest": hashlib.sha256(content).hexdigest()},
+				"page_count": count, "mode": "analysis", "upload_note": "Notiz", "saved_receipts": [], **fields,
 			},
 		}}, {})
-		return self.job.next_step()
+		return self.job.dispatch("tools/call", {"name": "get_assignment", "arguments": {}})
 
-	def test_original_and_local_crop_with_verified_submission(self):
-		original = self.stage(0)
-		self.assertEqual(original["structuredContent"]["context"]["upload_notiz"], "Notiz")
-		self.assertEqual(original["content"][0]["type"], "image")
-		self.assertNotIn("original", original["structuredContent"])
-		crop = self.stage(1)
-		with Image.open(io.BytesIO(base64.b64decode(crop["content"][0]["data"]))) as image:
-			self.assertEqual(image.size, (20, 24))
-		with self.assertRaises(ValueError):
-			self.job.call("submit_receipt", {"receipt": {}})
-		with self.assertRaises(ValueError):
-			self.job.call("lookup_supplier", {})
-		self.erp.request.side_effect = [
-			({"message": {"attempt": "current-attempt"}}, {}),
-			({"message": {"structuredContent": {"match": {"name": "Testmarkt"}}}}, {}),
-			({"message": {"structuredContent": {"positions": [{"description": "synthetic raw text"}]}}}, {}),
-			({"message": {"structuredContent": {"accounts": []}}}, {}),
-			({"message": {"structuredContent": {"verified_json": '{"candidates":[]}', "digest": "verified"}}}, {}),
-			({"message": SCOPE | {"status": "Done"}}, {}),
-		]
-		self.job.call("start_accounting_comparison", {"merchant": "Testmarkt"})
-		for name in TOOLS[:3]:
-			self.job.call(name, {})
-		self.assertEqual(self.job.call("verify_shortlist", {"shortlist": []}), {"candidates": []})
-		self.assertEqual(self.job.call("submit_receipt", {"receipt": {"gesamtbetrag": 24.1}}), {"status": "Done"})
-		data = self.erp.request.call_args.kwargs["data"]
-		self.assertEqual(data["crops"], [crop["content"][0]["data"]])
-		self.assertEqual(data["evidence_attempt"], "current-attempt")
-		self.assertEqual(data["evidence_digest"], "verified")
-		with self.assertRaises(ValueError):
-			self.job.call("lookup_supplier", {})
-
-	def test_analysis_error_records_owner_and_retry_action(self):
-		self.stage(0)
-		self.erp.request.return_value = ({"message": SCOPE | {"status": "AnalysisError"}}, {})
-		self.assertEqual(self.job.call("fail_receipt_step", {}), {"status": "AnalysisError"})
-		self.assertTrue(self.erp.request.call_args.kwargs["data"]["failed"])
-		patch = self.paperclip.request.call_args
-		self.assertEqual(patch.args, ("PATCH", "/api/issues/assigned-issue"))
-		self.assertEqual(patch.kwargs["data"]["status"], "blocked")
-		self.assertEqual(patch.kwargs["data"]["unblockDescriptor"]["owner"], {"agentId": "assigned-agent"})
-		self.assertEqual(patch.kwargs["headers"], {"X-Paperclip-Run-Id": "assigned-run"})
-
-	def test_large_pdf_reuses_original_and_crops_the_final_page(self):
-		pages = [Image.new("RGB", (40, 24), (10 * i, 0, 0)) for i in range(1, 21)]
+	def pdf(self):
 		with io.BytesIO() as output:
-			pages[0].save(output, "PDF", save_all=True, append_images=pages[1:])
-			content = output.getvalue()
-		digest = hashlib.sha256(content).hexdigest()
-		task = {
-			"step": 0, "page_limit": 20, "original": {"extension": "pdf", "digest": digest,
-				"content": base64.b64encode(content).decode("ascii")},
-			"system": "Synthetic", "context": {}, "accounting_context": {},
-		}
-		self.erp.request.return_value = ({"message": SCOPE | {"status": "Running", "task": task}}, {})
-		overview = self.job.next_step()["content"]
-		self.assertEqual(len(overview), 20)
-		self.assertEqual({image["mimeType"] for image in overview}, {"image/jpeg"})
+			pdf = Canvas(output, pagesize=(100, 100))
+			for number in range(1, 21):
+				pdf.drawString(10, 70, f"Synthetic {number}")
+				pdf.showPage()
+			pdf.save()
+			return output.getvalue()
 
-		task = dict(task, step=1, original={"extension": "pdf", "digest": digest},
-			regions=[[20, 500, 0, 1000, 1000]])
-		self.erp.request.return_value = ({"message": SCOPE | {"status": "Running", "task": task}}, {})
-		with patch("receipt_codex_mcp.render_pages", wraps=render_pages) as render:
-			crop, = self.job.next_step()["content"]
-		self.assertEqual(render.call_args.kwargs["page_numbers"], [20])
-		self.assertEqual(self.erp.request.call_args.kwargs["data"], {"original_digest": digest})
-		self.assertEqual(crop["mimeType"], "image/png")
-		with Image.open(io.BytesIO(base64.b64decode(crop["data"]))) as image:
-			self.assertGreater(image.getpixel((2, 2))[0], 190)
-
-	def test_upload_question_can_read_pages_and_saves_answer_only_to_erp(self):
-		task = self.stage(0, mode="upload_question")
-		self.assertEqual(task["structuredContent"]["mode"], "upload_question")
-		self.assertEqual(self.job.call("read_upload_question_pages", {"pages": [1]})["structuredContent"], {"pages": [1]})
+	def test_twenty_pages_with_real_text_and_precise_worker_attachment(self):
+		content = self.pdf()
+		assignment = self.assign(content, "pdf", 20)
+		self.assertNotIn("content", assignment)
+		task = assignment["structuredContent"]
+		self.assertEqual(task["upload_note"], "Notiz")
+		self.assertEqual(Path(task["original_path"]).read_bytes(), content)
+		self.assertEqual(Path(task["original_path"]).stat().st_mode & 0o777, 0o400)
+		self.assertEqual(self.job.call("read_page_text", {"page": 20, "offset": 0})["text"], "Synthetic 20")
 		with self.assertRaises(ValueError):
-			self.job.call("submit_inventory", {"inventory": {}})
+			self.job.call("read_page_text", {"page": 21, "offset": 0})
+		view = self.job.call("view_page", {"page": 20, "bounds": [0, 0, 1000, 500], "max_side": 1000})
+		image_data, = view["content"]
+		with Image.open(io.BytesIO(base64.b64decode(image_data["data"]))) as image:
+			self.assertEqual(image.size, (1000, 500))
+		regions = [[20, 0, 0, 1000, 500], [19, 0, 0, 1000, 500]]
+		attachment = self.job.call("prepare_attachment", {"regions": regions, "max_side": 800})
+		path = Path(attachment["path"])
+		content = path.read_bytes()
+		self.assertEqual(attachment["format"], "pdf")
+		self.erp.request.return_value = ({"message": SCOPE | {
+			"status": "Running", "receipt_id": "saved", "receipt_key": "p20-19",
+			"regions": regions, "processed_receipts": 1, "supplier_requested": False,
+		}}, {})
+		result = self.job.call("submit_receipt", {"receipt": {}, "receipt_key": "p20-19",
+			"attachment_id": attachment["attachment_id"], "use_comparison": False})
+		self.assertEqual(result["receipt_id"], "saved")
+		self.assertEqual(base64.b64decode(self.erp.request.call_args.kwargs["data"]["attachment"]["content"]), content)
+		self.assertNotIn("evidence_attempt", self.erp.request.call_args.kwargs["data"])
+		self.assertFalse(path.exists())
+		self.assertEqual(self.job.assignment()["saved_receipts"][0]["receipt_id"], "saved")
+
+	def test_upload_question_can_read_last_page_and_saves_answer_only_to_erp(self):
+		assignment = self.assign(self.pdf(), "pdf", 20, mode="upload_question")
+		self.assertEqual(assignment["structuredContent"]["mode"], "upload_question")
+		self.assertEqual(self.job.call("read_page_text", {"page": 20, "offset": 0})["text"], "Synthetic 20")
+		with self.assertRaises(ValueError):
+			self.job.call("prepare_attachment", {"regions": [[20, 0, 0, 1000, 500]], "max_side": 400})
 		self.erp.request.return_value = ({"message": SCOPE | {"status": "Answered"}}, {})
-		answer = "Diese vertrauliche synthetische Antwort steht nur in ERPNext."
+		answer = "Diese synthetische Antwort steht nur in ERPNext."
 		self.assertEqual(self.job.call("answer_upload_question", {"answer": answer}), {"status": "Answered"})
 		self.assertEqual(self.erp.request.call_args.kwargs["data"], {"step": 0, "answer": answer})
 		self.assertEqual(self.paperclip.request.call_args.kwargs["data"], {
 			"status": "done", "comment": "Rückfrage beantwortet. Die Antwort steht in ERPNext.",
 		})
+
+	def test_analysis_error_records_owner_and_retry_action(self):
+		self.assign(self.pdf(), "pdf", 20)
+		self.erp.request.return_value = ({"message": SCOPE | {"status": "AnalysisError"}}, {})
+		self.assertEqual(self.job.call("fail_analysis", {}), {"status": "AnalysisError"})
+		patch = self.paperclip.request.call_args
+		self.assertEqual(patch.args, ("PATCH", "/api/issues/assigned-issue"))
+		self.assertEqual(patch.kwargs["data"]["status"], "blocked")
+		self.assertEqual(patch.kwargs["data"]["unblockDescriptor"]["owner"], {"agentId": "assigned-agent"})
 
 	def test_raw_codex_events_do_not_reach_paperclip(self):
 		for item_type in ("mcp_tool_call", "reasoning", "agent_message"):
@@ -134,7 +114,7 @@ class TestReceiptCodexMcp(unittest.TestCase):
 		prefix = ["-c", 'shell_environment_policy.inherit="none"']
 		args = prefix + ["exec", "--json", "--skip-git-repo-check",
 			"resume", "01999b8a-2d3d-7cc0-81b9-cbaefc1eab94", "-"]
-		command, filtered = command_for("/test/codex", args, assigned=True)
+		command, filtered = command_for("/test/codex", args, assigned=True, workdir="/test/run")
 		self.assertTrue(filtered)
 		self.assertEqual(command[:6], ["/test/codex", "-a", "never", *prefix, "exec"])
 		self.assertIn("code_mode", command)
