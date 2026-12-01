@@ -92,10 +92,12 @@ Damit die vollen 30 MiB über HTTP ankommen, braucht die ERPNext-Site
 Multipart- und JSON-Overhead. Den vorgeschalteten Proxy auf mindestens 50 MiB
 setzen. Die Site-Einstellung betrifft auch andere ERPNext-Uploads. Nach der
 Änderung die ERPNext-Dienste neu laden. App und Paperclip-Worker auf denselben
-App-Stand bringen. Der Codex-Worker hält die Originaldatei für den laufenden
-Auftrag im Speicher. Für die Inventarisierung verwendet er nummerierte
-PDF-Vorschauen. Für jeden Bon rendert und prüft der Ablauf nur die betroffenen
-Seiten in voller Auflösung.
+App-Stand bringen. Der Codex-Worker legt das bytegenaue Original in einem
+privaten temporären Auftragsverzeichnis ab. Der Mitarbeiter erhält den Pfad,
+die Upload-Notiz und gespeicherte Bonreferenzen. Er fordert Text, Seitenansichten
+und Zoomausschnitte gezielt an und reicht fertige PNG- oder PDF-Anhänge ein.
+ERPNext prüft Umfang, Dateimetadaten, Seitenbezug und die Bindung an den
+aktuellen Paperclip-Lauf. Bei Laufende wird das temporäre Verzeichnis entfernt.
 
 ### Paperclip-Mitarbeiter Barauslagen mit Codex
 
@@ -111,8 +113,9 @@ ihn je Upload oder Revision.
 Verwende einen absoluten Pfad zur Codex CLI **0.166.0**. Der CLI-Prozess
 benötigt eine auf dem Testhost eingerichtete Codex-Anmeldung und ein
 bildfähiges Modell wie `gpt-6.2-sol`. Der Worker benötigt Python mit
-Pillow und pypdfium2. Erzwinge bei Testsite und Worker kompatible Versionen
-von Pillow und pypdfium2, weil die Pixel des Zuschnitts überprüft werden.
+Pillow, pypdfium2 und ReportLab für mehrseitige Bon-Anhänge. Die PDF-Seiten
+und Zuschnitte werden ausschließlich auf dem Worker gerendert.
+ERPNext speichert die gelieferten Anhangsbytes unverändert.
 Das App-Verzeichnis muss für die Worker-Laufzeit lesbar sein. Beispiel für
 die Agent-Konfiguration (Pfade anpassen):
 
@@ -145,6 +148,10 @@ Der Startbefehl heißt `codex`, damit Paperclip den Hello-Test ausführt.
 Das Skript braucht Python mit den genannten Bildbibliotheken im `PATH`
 der Agentenlaufzeit. Die eigentliche Codex CLI steht unter dem absoluten
 Pfad in `HV_RECEIPT_CODEX_BINARY`.
+Prüfe nach dem Speichern in Paperclip, dass der Agent bereit ist und
+`idle` erreicht. Setze einen pausierten Agenten in der isolierten Company
+fort. Ein erfolgreicher Adaptertest allein belegt noch keinen gestarteten
+Issue-Lauf.
 
 Hinterlege zusätzlich `HV_RECEIPT_PILOT_KEY` und `HV_RECEIPT_PILOT_SECRET`
 im Paperclip Secret Store. Lege diese Zugangsdaten für einen eigenen
@@ -153,8 +160,12 @@ Der Startbefehl konfiguriert den MCP-Server für den zugewiesenen Run und
 startet genau eine Codex CLI. Paperclip behält Issue, Zuweisung, Verlauf und
 Status. ERPNext bindet die bytegenaue Originaldatei, Vorschlagsschritte
 und FAC-Leseoperationen an den von Paperclip validierten Run. Der Worker
-rendert das Original und schneidet mit Pillow lokal zu. Abgeschlossene
+entscheidet über Seitenzugriff, Rendern und Zuschnitt. Abgeschlossene
 Vorschläge, geprüfte Quellen und Rückfragen stehen in der Buchungs-Inbox.
+Bei lesbarem Händler führt der Mitarbeiter vor der Einreichung einen
+FAC-Abgleich in einer nativen JavaScript-Zelle aus. Die Zelle gibt nur die
+geprüfte Kurzliste zurück. Fehlen passende Quellen, bleibt die Auswahl leer
+und die Sachbearbeitung prüft die Kontierung.
 Bei `blocked` den technischen Fehler beheben und in Paperclip dasselbe
 Issue fortsetzen. ERPNext setzt beim ersten ausstehenden Bon fort.
 
@@ -164,8 +175,8 @@ Dem separaten API-Benutzer zusätzlich `HV Proposal Agent` und über die
 Rollenkonfiguration ausschließlich Leserechte auf `Supplier` geben.
 Der Vorschlagsdienst akzeptiert für `Paperclip Bonanalyse` ausschließlich
 serverseitig autorisierte Aufrufe aus dem verifizierten Auftragskontext.
-`submit_receipt` übernimmt den Händlernamen aus der validierten Bonanalyse
-und verwendet das FAC-Vorschlagswerkzeug. Eindeutige Stammdaten haben
+`suggest_supplier` übernimmt den Händlernamen aus dem bereits gespeicherten
+Bon und verwendet das FAC-Vorschlagswerkzeug. Eindeutige Stammdaten haben
 Vorrang. Mehrdeutige Treffer erscheinen als Rückfrage.
 
 Neue Lieferantenvorschläge und Buchungsfreigaben aus demselben Upload landen

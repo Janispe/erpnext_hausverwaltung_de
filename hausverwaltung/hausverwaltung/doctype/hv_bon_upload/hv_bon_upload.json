@@ -9,7 +9,8 @@
   "file_url",
   "receipt_digest",
   "receipt_context",
-  "note"
+  "note",
+  "source_page_count"
  ],
  "fields": [
   {
@@ -36,6 +37,12 @@
    "fieldname": "note",
    "fieldtype": "Small Text",
    "label": "Notiz"
+  },
+  {
+   "fieldname": "source_page_count",
+   "fieldtype": "Int",
+   "label": "Seiten im Original",
+   "read_only": 1
   }
  ],
  "permissions": [
