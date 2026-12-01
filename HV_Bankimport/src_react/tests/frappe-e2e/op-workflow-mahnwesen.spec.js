@@ -751,7 +751,7 @@ test("OP-Workflow deckt komplexe Mahnwesen- und Offene-Posten-UI-Kanten ab", asy
 	await expect(page.getByRole("heading", { name: "Mahnung erstellen" })).toBeVisible();
 	await expect(page.locator(".mh-tenant-select")).toHaveValue("CUST-UI-ALT");
 	await expect(page.getByText("SI-UI-MAHN-0003").first()).toBeVisible();
-	await expect(page.getByText(/Keine Briefregeln eingerichtet/)).toBeVisible();
+	await expect(page.getByText(/Forderungsart der ausgewählten Rechnungen ist nicht eindeutig belegt/)).toBeVisible();
 	await expect(page.getByRole("button", { name: "Als Draft speichern" })).toBeDisabled();
 	await page.getByLabel("Briefvorlage für diesen Fall").selectOption("");
 	await page.getByRole("button", { name: "Als Draft speichern" }).click();
@@ -1577,6 +1577,7 @@ frappe.db.commit()`);
 		}
 		if (additionalInvoices.length) {
 			benchPython(`import frappe
+from hausverwaltung.cypress_fixtures import cleanup_real_op_dunning
 assert frappe.conf.hv_disposable_test_site
 if ${secondFinal ? "True" : "False"}:
     dunning = frappe.get_doc("Dunning", ${JSON.stringify(secondFinal?.dunning || "")})
@@ -1584,10 +1585,8 @@ if ${secondFinal ? "True" : "False"}:
         dunning.cancel()
     frappe.delete_doc("Dunning", dunning.name, force=True)
 for name in ${JSON.stringify(additionalInvoices)}:
-    invoice = frappe.get_doc("Sales Invoice", name)
-    invoice.cancel()
-    frappe.delete_doc("Sales Invoice", name)
-frappe.db.commit()`);
+    result = cleanup_real_op_dunning("", sales_invoice=name)
+    assert name in result["deleted"]["Sales Invoice"], result`);
 		}
 		for (const fixture of fixtures.reverse()) cleanupRealDunning(fixture);
 	}
