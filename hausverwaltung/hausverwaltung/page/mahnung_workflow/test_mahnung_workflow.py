@@ -3,6 +3,7 @@ from datetime import date
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.client import cancel as cancel_standard_document
 from frappe.client import get as get_standard_document
 from frappe.desk.form.load import get_communication_data
 from frappe.email.doctype.email_account.email_account import EmailAccount
@@ -11,9 +12,10 @@ from frappe.email.doctype.email_queue.email_queue import EmailQueue, SendMailCon
 from frappe.model.base_document import get_controller
 from frappe.utils import add_days, nowdate
 
+from hausverwaltung.hausverwaltung.doctype.hv_dunning_dispatch.hv_dunning_dispatch import load_dispatch
 from hausverwaltung.hausverwaltung.overrides import test_payment_dimensions_integration as payment_tests
 from hausverwaltung.hausverwaltung.page.mahnung_workflow import mahnung_workflow
-from hausverwaltung.hausverwaltung.patches.post_model_sync import protect_dunning_dispatch_evidence
+from hausverwaltung.hausverwaltung.patches.post_model_sync import move_dunning_dispatch_evidence
 from hausverwaltung.hausverwaltung.utils import test_dunning_installments_integration as installment_tests
 
 
@@ -275,11 +277,11 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 	def _invoice(self):
 		return installment_tests.TestDunningInstallmentsIntegration._invoice(self)
 
-	def _letter_type(self, invoice):
+	def _letter_type(self, invoice, *, fee=5):
 		label = self.point
 		return frappe.get_doc({
 			"doctype": "Dunning Type", "dunning_type": label, "company": self.company,
-			"dunning_fee": 5, "rate_of_interest": 0, "income_account": invoice.items[0].income_account,
+			"dunning_fee": fee, "rate_of_interest": 0, "income_account": invoice.items[0].income_account,
 			"cost_center": self.cc,
 		}).insert().name
 
@@ -344,7 +346,6 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		queue = frappe.get_doc("Email Queue", result["email_queue"])
 		self.assertEqual({row.recipient for row in queue.recipients}, set(selected))
 		self.assertEqual(self._queue_names(dunning), [queue.name])
-		doc.hv_dispatch = None
 		with self.assertRaisesRegex(frappe.ValidationError, "E-Mail-Versand läuft noch"):
 			doc.cancel()
 		self.assertEqual(frappe.db.get_value("Dunning", dunning, "docstatus"), 1)
@@ -407,17 +408,20 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		self.assertIsNone(archived["email_queue"])
 
 		# Simulate a pre-migration Communication and check that its archived status survives.
-		dispatch = frappe.parse_json(frappe.db.get_value("Dunning", dunning, "hv_dispatch"))
+		dispatch = load_dispatch(dunning)
 		dispatch.pop("communication_message_id")
 		frappe.db.set_value("Dunning", dunning, "hv_dispatch", frappe.as_json(dispatch))
+		frappe.db.delete("HV Dunning Dispatch", {"name": dunning})
 		frappe.db.set_value("Communication", queue.communication, "recipients", ", ".join(selected))
 		communication = frappe.get_doc("Communication", queue.communication)
 		communication.append("timeline_links", {
 			"link_doctype": "Customer", "link_name": other.kunde,
 		}).db_insert()
-		with patch.object(protect_dunning_dispatch_evidence, "ensure_dispatch_fields"):
-			protect_dunning_dispatch_evidence.execute()
-			protect_dunning_dispatch_evidence.execute()
+		with patch.object(move_dunning_dispatch_evidence, "ensure_dispatch_fields"):
+			move_dunning_dispatch_evidence.execute()
+			move_dunning_dispatch_evidence.execute()
+		self.assertFalse(frappe.db.get_value("Dunning", dunning, "hv_dispatch"))
+		self.assertEqual(load_dispatch(dunning)["recipients"], selected)
 		self.assertFalse(frappe.db.get_value("Communication", queue.communication, "recipients"))
 		self.assertNotIn(queue.communication, {entry.name for entry in get_communication_data("Customer", other.kunde)})
 		self.assertEqual(mahnung_workflow.get_dunning_detail(dunning)["email_sent_to"], selected)
@@ -439,7 +443,7 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			"link_doctype": "Customer", "link_name": self.contract.kunde,
 		}).db_insert()
 		args = {
-			"dunning_type": self._letter_type(first_invoice), "posting_date": "2026-10-16",
+			"dunning_type": self._letter_type(first_invoice, fee=0), "posting_date": "2026-10-16",
 			"zinsen_aktiv": False, "mahngebuehr": 0,
 		}
 		first_args = dict(args, sales_invoices=[first_invoice.name])
@@ -517,7 +521,7 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			frappe.get_doc({
 				"doctype": "Custom DocPerm", "parent": doctype, "parenttype": "DocType",
 				"parentfield": "permissions", "role": role.name, "read": 1, "permlevel": 0,
-				"create": int(doctype == "Dunning"), "submit": int(doctype == "Dunning"),
+				**dict.fromkeys(("create", "write", "submit", "cancel"), int(doctype == "Dunning")),
 			}).db_insert()
 			frappe.clear_cache(doctype=doctype)
 		user = frappe.get_doc({
@@ -546,6 +550,8 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			self.assertFalse(standard.get("hv_dispatch"))
 			self.assertNotIn(shared, frappe.as_json(standard))
 			self.assertNotIn(legacy, frappe.as_json(standard))
+			with self.assertRaises(frappe.PermissionError):
+				get_standard_document("HV Dunning Dispatch", first_result["dunning"])
 			with self.assertRaisesRegex(frappe.ValidationError, "fehlt eine gültige"):
 				mahnung_workflow.retry_dunning_email(first_result["dunning"])
 			with self.assertRaisesRegex(frappe.ValidationError, "fehlt eine gültige"):
@@ -561,6 +567,16 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			mahnung_workflow.retry_dunning_email(second_result["dunning"])
 		for result in (first_result, second_result):
 			self.assertEqual(frappe.db.get_value("Email Queue", result["email_queue"], "status"), "Error")
+
+		try:
+			frappe.set_user(user.name)
+			cancelled = cancel_standard_document("Dunning", first_result["dunning"])
+		finally:
+			frappe.set_user(previous_user)
+		self.assertEqual(cancelled["docstatus"], 2)
+		self.assertFalse(cancelled.get("hv_dispatch"))
+		self.assertNotIn(shared, frappe.as_json(cancelled))
+		self.assertNotIn(legacy, frappe.as_json(cancelled))
 
 	def test_cancelled_failed_queue_cannot_send_after_standard_retry(self):
 		address = "cancelled@example.invalid"

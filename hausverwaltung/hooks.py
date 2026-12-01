@@ -299,6 +299,7 @@ doc_events = {
 		],
 		"on_submit": "hausverwaltung.hausverwaltung.doctype.dunning.create_dunning_fee_invoice",
 		"on_cancel": "hausverwaltung.hausverwaltung.doctype.dunning.cancel_dunning_fee_invoice",
+		"on_trash": "hausverwaltung.hausverwaltung.doctype.hv_dunning_dispatch.hv_dunning_dispatch.delete_dispatch",
 	},
 	"Dunning Type": {
 		"validate": "hausverwaltung.hausverwaltung.doctype.dunning.validate_dunning_type_serienbrief_werte",

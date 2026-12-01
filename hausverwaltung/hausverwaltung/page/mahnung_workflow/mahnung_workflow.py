@@ -16,6 +16,10 @@ from frappe import _
 from frappe.permissions import has_permission
 from frappe.utils import add_days, cint, date_diff, flt, nowdate, validate_email_address
 
+from hausverwaltung.hausverwaltung.doctype.hv_dunning_dispatch.hv_dunning_dispatch import (
+    load_dispatch,
+    store_dispatch,
+)
 from hausverwaltung.hausverwaltung.overrides.email_queue import (
     DUNNING_DISPATCH_ACTIVE,
     DUNNING_DISPATCH_CANCELLED,
@@ -517,14 +521,14 @@ def create_dunning(
     pdf_content = _render_dunning_pdf(doc)
     queue = _send_dunning_email(doc, recipients=recipients, pdf_content=pdf_content) if recipients else None
     pdf_file = _save_dunning_pdf(doc, pdf_content)
-    doc.db_set("hv_dispatch", frappe.as_json({
+    store_dispatch(doc.name, {
         "kanal": kanal,
         "recipients": recipients,
         "pdf": pdf_file.file_url,
         "email_queue": queue.name if queue else None,
         "communication": queue.communication if queue else None,
         "communication_message_id": queue.message_id if queue else None,
-    }))
+    })
 
     dispatch = _dispatch_details(doc)
     docs = _dispatch_document_links(doc, summe, dispatch)
@@ -852,7 +856,7 @@ def _dispatch_queue(doc, dispatch, *, for_update=False):
 
 
 def _dispatch_details(doc) -> dict:
-    dispatch = frappe.parse_json(doc.get("hv_dispatch") or "{}")
+    dispatch = load_dispatch(doc.name)
     queue = _dispatch_queue(doc, dispatch)
     status = _("Versandstatus unbekannt")
     sent_to = sorted(row.recipient for row in queue.recipients if row.status == "Sent") if queue else []
@@ -929,7 +933,7 @@ def retry_dunning_email(dunning: str) -> dict:
     doc.check_permission("submit")
     if doc.docstatus != 1:
         frappe.throw(_("Nur für eine gebuchte Mahnung kann der E-Mail-Versand wiederholt werden."))
-    dispatch = frappe.parse_json(doc.get("hv_dispatch") or "{}")
+    dispatch = load_dispatch(doc.name)
     queue = _dispatch_queue(doc, dispatch, for_update=True)
     if not queue:
         frappe.throw(_("Für diese Mahnung ist kein nachweisbarer E-Mail-Auftrag vorhanden."))
@@ -946,8 +950,7 @@ def retry_dunning_email(dunning: str) -> dict:
 
 
 def validate_dunning_dispatch_can_cancel(doc, method=None) -> None:
-    stored = frappe.db.get_value("Dunning", doc.name, "hv_dispatch", for_update=True)
-    dispatch = frappe.parse_json(stored or "{}")
+    dispatch = load_dispatch(doc.name, for_update=True)
     queue = _dispatch_queue(doc, dispatch, for_update=True)
     if not queue:
         return
