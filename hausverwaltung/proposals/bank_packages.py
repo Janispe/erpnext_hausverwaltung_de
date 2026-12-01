@@ -5,7 +5,7 @@ from datetime import timedelta
 import frappe
 from frappe.utils import now_datetime
 
-from . import bank_action as actions, domain, frappe_service as core, registry
+from . import bank_action as actions, bank_dispatch, domain, frappe_service as core, registry
 from .frappe_guards import service_scope
 
 REQUEST = "HV Bank Proposal Request"
@@ -175,9 +175,11 @@ def publish(import_name, package, lanes, reason=""):
 	agent = _agent()
 	if not isinstance(package, str) or not package.startswith(BANK_PREFIX):
 		raise ValueError("Bankimport-Paketkennungen beginnen mit BANK-.")
-	actions.import_document(import_name, "write")
+	permission = "read" if package.startswith(bank_dispatch.PACKAGE_PREFIX) else "write"
+	actions.import_document(import_name, permission)
 	actions.lock_import(import_name)
-	doc = actions.import_document(import_name, "write", lock=True)
+	doc = actions.import_document(import_name, permission, lock=True)
+	bank_dispatch.check_package(agent, doc, package)
 	lanes = core._json(lanes, list)
 	rows = {row.name for row in doc.rows}
 	if (not rows or len(lanes) != len(rows) or any(not isinstance(lane, dict) or not isinstance(lane.get("row"), str) for lane in lanes)

@@ -20,6 +20,7 @@ frappe.ui.form.on('Bankauszug Import', {
         frappe.set_route('bankimport_v2');
       });
       frm.add_custom_button('CSV parsen', () => parse_csv(frm), 'Aktionen');
+      _showBankAgentDispatch(frm);
       frm.add_custom_button('Bank Transaktionen erstellen', () => create_transactions(frm), 'Aktionen');
       frm.add_custom_button('Party in Bank Transactions neu zuordnen (alle)', () => relink_parties(frm), 'Aktionen');
       frm.add_custom_button('Saldo neu prüfen', () => refresh_saldo(frm), 'Aktionen');
@@ -58,6 +59,43 @@ frappe.ui.form.on('Bankauszug Import', {
     // auto parse when file changes (optional)
   }
 });
+
+const bankDispatchApi = 'hausverwaltung.proposals.bank_dispatch.';
+
+async function _showBankAgentDispatch(frm) {
+  const importName = frm.doc.name;
+  const args = { import_name: importName };
+  const getStatus = () => frappe.call({ method: bankDispatchApi + 'status', args, type: 'GET' });
+  if (!(await getStatus()).message?.name || frm.doc.name !== importName) return;
+
+  frm.add_custom_button(__('Bankagent-Auftrag'), async () => {
+    const { message: job } = await getStatus();
+    const statuses = {
+      Queued: __('Wartet auf Zustellung'),
+      'Delivery Error': __('Zustellung fehlgeschlagen'),
+      Dispatched: __('An Paperclip übergeben'),
+      Superseded: __('Durch neueren Zeilenstand ersetzt'),
+    };
+    const dialog = new frappe.ui.Dialog({ title: __('Bankagent-Auftrag') });
+    const text = [statuses[job?.status] || __('Kein Auftrag für diesen Zeilenstand')];
+    if (job?.attempts) text.push(__('Zustellversuche') + ' ' + job.attempts);
+    if (job?.issue_id) text.push(__('Paperclip-Auftrags-ID') + ' ' + job.issue_id);
+    if (job?.error_message && job.status === 'Delivery Error') text.push(job.error_message);
+    dialog.$body.text(text.join(' · '));
+    if (job?.status === 'Delivery Error' && frm.perm?.[0]?.write) {
+      dialog.set_primary_action(__('Zustellung wiederholen'), async () => {
+        await frappe.call({
+          method: bankDispatchApi + 'retry',
+          args: { ...args, dispatch_id: job.name },
+          freeze: true,
+        });
+        dialog.hide();
+        frappe.show_alert({ message: __('Zustellung vorgemerkt'), indicator: 'blue' });
+      });
+    }
+    dialog.show();
+  }, 'Aktionen');
+}
 
 function _computePhase(frm) {
   const rows = frm.doc.rows || [];

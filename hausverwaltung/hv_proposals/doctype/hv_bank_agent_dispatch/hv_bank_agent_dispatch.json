@@ -1,0 +1,71 @@
+{
+ "doctype": "DocType",
+ "name": "HV Bank Agent Dispatch",
+ "module": "HV Proposals",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "permissions": [],
+ "field_order": [
+  "import_name",
+  "bank_account",
+  "row_digest",
+  "row_names",
+  "status",
+  "attempts",
+  "trigger_digest",
+  "issue_id",
+  "error_message"
+ ],
+ "fields": [
+  {
+   "fieldname": "import_name",
+   "fieldtype": "Data",
+   "label": "Import",
+   "search_index": 1
+  },
+  {
+   "fieldname": "bank_account",
+   "fieldtype": "Data",
+   "label": "Bank Account"
+  },
+  {
+   "fieldname": "row_digest",
+   "fieldtype": "Data",
+   "label": "CSV Row Digest"
+  },
+  {
+   "fieldname": "row_names",
+   "fieldtype": "Long Text",
+   "label": "Import Row Names"
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "options": "Queued\nDelivery Error\nDispatched\nSuperseded",
+   "default": "Queued",
+   "search_index": 1
+  },
+  {
+   "fieldname": "attempts",
+   "fieldtype": "Int",
+   "label": "Attempts",
+   "default": "0"
+  },
+  {
+   "fieldname": "trigger_digest",
+   "fieldtype": "Data",
+   "label": "Trigger Digest"
+  },
+  {
+   "fieldname": "issue_id",
+   "fieldtype": "Data",
+   "label": "Paperclip Issue ID"
+  },
+  {
+   "fieldname": "error_message",
+   "fieldtype": "Data",
+   "label": "Delivery Error"
+  }
+ ]
+}

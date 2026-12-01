@@ -398,7 +398,10 @@ scheduler_events = {
 		"hausverwaltung.hausverwaltung.integrations.paperless.retry_failed_exports"
 	],
 	"cron": {
-		"* * * * *": ["hausverwaltung.hausverwaltung.services.receipt_batch.deliver_jobs"],
+		"* * * * *": [
+			"hausverwaltung.hausverwaltung.services.receipt_batch.deliver_jobs",
+			"hausverwaltung.proposals.bank_dispatch.deliver_jobs",
+		],
 		"*/5 * * * *": [
 			"hausverwaltung.hausverwaltung.agent_tools.email_api.sync_stalwart_email_drafts",
 		],

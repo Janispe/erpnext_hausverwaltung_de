@@ -1754,10 +1754,13 @@ def parse_csv(docname: str) -> Dict[str, Any]:
             "row_status": existing_status,
         })
 
-    # replace child table
-    doc.set("rows", [])
-    for r in rows:
-        doc.append("rows", r)
+    from hausverwaltung.proposals import bank_dispatch
+
+    dispatch_digest = None
+    import_rows = rows
+    if bank_dispatch.enabled() and rows:
+        import_rows, dispatch_digest = bank_dispatch.prepare_rows(doc, rows)
+    doc.set("rows", import_rows)
 
     # Saldo-Felder aus CSV. Reihenfolge:
     #   1. Footer "Kontostand;<datum>;;;<betrag>" = echter Schluss-Saldo (bevorzugt).
@@ -1777,6 +1780,7 @@ def parse_csv(docname: str) -> Dict[str, Any]:
     doc.save()
     auto_create = _auto_create_transactions_for_ready_rows(doc.name)
     _recompute_doc_status(doc.name)
+    bank_dispatch.record(doc, dispatch_digest)
     return {
         "rows": rows,
         "count": len(rows),
