@@ -1562,7 +1562,7 @@ frappe.db.commit()`);
 		expect((await rejectedRetry).ok()).toBe(false);
 		const staleAddressDialog = page.getByRole("dialog").filter({ hasText: /bestätigte Empfängerliste passt nicht mehr/ });
 		await expect(staleAddressDialog).toBeVisible();
-		await page.keyboard.press("Escape");
+		await staleAddressDialog.getByRole("button").click();
 		await expect(staleAddressDialog).toBeHidden();
 		await expect(page.locator(".mh-past-status")).toContainText("E-Mail-Versand fehlgeschlagen");
 		changeDunningMailAddress(partial.contact, confirmedAddress);
