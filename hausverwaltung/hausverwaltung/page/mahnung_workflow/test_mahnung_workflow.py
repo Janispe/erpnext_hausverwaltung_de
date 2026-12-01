@@ -1,6 +1,7 @@
 import unittest
 from datetime import date
 from email import message_from_bytes
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import frappe
@@ -513,7 +514,8 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			session.sendmail.side_effect = None
 			queue.reload().send()
 		self.assertEqual([call.kwargs["to_addrs"] for call in session.sendmail.call_args_list], [first, second, second])
-		archived_pdf = frappe.get_doc("File", {"file_url": result["pdf"]}).get_content()
+		archived_file = frappe.get_doc("File", {"file_url": result["pdf"]})
+		archived_pdf = Path(archived_file.get_full_path()).read_bytes()
 		self.assertEqual(archived_pdf, pdf)
 		for call in session.sendmail.call_args_list:
 			payload = call.kwargs["msg"]
