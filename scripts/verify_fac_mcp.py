@@ -9,7 +9,10 @@ import json
 import os
 import sys
 import urllib.error
-import urllib.request
+if __package__:
+    from .fac_mcp_client import FacMcpClient
+else:
+    from fac_mcp_client import FacMcpClient
 
 REQUIRED = {
     "agent_mail_merge_list_templates",
@@ -32,28 +35,7 @@ def main():
     authorization = os.environ.get("FAC_AUTH_HEADER")
     if not url or not authorization:
         raise RuntimeError("FAC_MCP_URL und FAC_AUTH_HEADER muessen gesetzt sein.")
-    headers = {
-        "Authorization": authorization,
-        "Accept": "application/json, text/event-stream",
-        "Content-Type": "application/json",
-        "MCP-Protocol-Version": "2025-06-18",
-    }
-
-    def rpc(method, params=None):
-        request = urllib.request.Request(
-            url,
-            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}).encode(),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=30) as response:
-            body = json.load(response)
-        if body.get("error"):
-            raise RuntimeError(f"{method}: MCP-Fehler {body['error'].get('code')}")
-        return body["result"]
-
-    rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                       "clientInfo": {"name": "hv-fac-verify", "version": "1"}})
+    rpc = FacMcpClient(url, authorization).rpc
     tools = rpc("tools/list")["tools"]
     names = {tool["name"] for tool in tools}
     missing = REQUIRED - names
