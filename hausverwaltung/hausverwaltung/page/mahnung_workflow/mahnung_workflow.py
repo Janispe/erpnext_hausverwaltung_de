@@ -39,6 +39,8 @@ LETTER_RULE_FIELDS = {
     "standard": "mahnung_brief_standard",
     "teilzahlung": "mahnung_brief_teilzahlung",
     "staffelmiete": "mahnung_brief_staffelmiete",
+    "bk_nachzahlung": "mahnung_brief_bk_nachzahlung",
+    "hk_nachzahlung": "mahnung_brief_hk_nachzahlung",
 }
 
 
@@ -71,7 +73,7 @@ def get_dunning_context(party: str | None = None) -> dict:
     briefvorlagen = _load_briefvorlagen()
     briefregeln = _load_briefregeln(briefvorlagen)
     customers = [party] if party else _mahnreife_customers()
-    mieter = [_build_mieter(c, with_letter_evidence=bool(briefregeln)) for c in customers]
+    mieter = [_build_mieter(c, with_letter_evidence=True) for c in customers]
 
     return {
         "today": nowdate(),
@@ -268,6 +270,52 @@ def _contract_rent_type(contract, today: str) -> str | None:
     return None
 
 
+RENT_ITEMS = {"Miete", "Betriebskosten", "Heizkosten", "Untermietzuschlag", "Garage/Stellplatz"}
+SETTLEMENT_ITEMS = {"BK Nachzahlung": "bk_nachzahlung", "HK Nachzahlung": "hk_nachzahlung"}
+OTHER_ITEMS = {"Mahngebuehr", "Mahnung", "Mahngebühr", "Sonstiges", "Sonstige"}
+
+
+def _invoice_claim_types(contract, invoices: list) -> dict[str, str]:
+    """Classify visible invoices based on exact position codes and tenancy identity."""
+    if not contract or not invoices:
+        return {}
+
+    items_by_invoice = {}
+    for row in frappe.get_all(
+        "Sales Invoice Item",
+        filters={
+            "parenttype": "Sales Invoice", "parentfield": "items",
+            "parent": ["in", [invoice.name for invoice in invoices]],
+        },
+        fields=["parent", "item_code", "wohnung"],
+    ):
+        items_by_invoice.setdefault(row.parent, []).append(row)
+
+    claims = {}
+    for invoice in invoices:
+        items = items_by_invoice.get(invoice.name, [])
+        units = {row.wohnung for row in items if row.wohnung}
+        if invoice.wohnung:
+            units.add(invoice.wohnung)
+        if units - {contract.wohnung}:
+            continue
+        if reference := invoice.mietabrechnung_id:
+            lease, _, period = reference.rpartition("|")
+            if lease != contract.name or not re.fullmatch(r"(?:0[1-9]|1[0-2])/\d{4}", period):
+                continue
+
+        codes = {row.item_code for row in items}
+        if "Miete" in codes and codes <= RENT_ITEMS:
+            claims[invoice.name] = "miete"
+        elif len(codes) == 1 and (kind := SETTLEMENT_ITEMS.get(next(iter(codes)))):
+            claims[invoice.name] = kind
+        elif codes and codes <= OTHER_ITEMS:
+            claims[invoice.name] = "sonstige"
+        elif len(codes & ({"Miete"} | SETTLEMENT_ITEMS.keys() | OTHER_ITEMS)) > 1:
+            claims[invoice.name] = "gemischt"
+    return claims
+
+
 def _payment_evidence(customer: str, invoices: list, today: str) -> dict[str, str]:
     """Compare the balance with active incoming Payment Entry allocations."""
     if not invoices:
@@ -446,7 +494,7 @@ def _build_mieter(customer: str, *, with_letter_evidence: bool = False) -> dict 
     today = nowdate()
     fields = ["name", "posting_date", "due_date", "grand_total", "outstanding_amount", "remarks"]
     if with_letter_evidence:
-        fields.extend(["rounded_total", "debit_to", "currency", "company"])
+        fields.extend(["rounded_total", "debit_to", "currency", "company", "wohnung", "mietabrechnung_id"])
     invoices = frappe.get_list(
         "Sales Invoice",
         filters={"customer": customer, "docstatus": 1, "is_return": 0, "outstanding_amount": [">", 0], "due_date": ["<", today]},
@@ -462,6 +510,13 @@ def _build_mieter(customer: str, *, with_letter_evidence: bool = False) -> dict 
         except Exception:
             recommendations[count] = None
     evidence = _payment_evidence(customer, invoices, today) if with_letter_evidence else {}
+    tenancy = _customer_tenancy(customer)
+    contract = None
+    if with_letter_evidence and tenancy and tenancy.wohnung:
+        doc = frappe.get_doc("Mietvertrag", tenancy.name)
+        if doc.has_permission("read") and doc.kunde == customer and doc.wohnung == tenancy.wohnung:
+            contract = doc
+    claims = _invoice_claim_types(contract, invoices)
     posten = [{
         "beleg": inv.name,
         "art": "Sales Invoice",
@@ -475,6 +530,7 @@ def _build_mieter(customer: str, *, with_letter_evidence: bool = False) -> dict 
         "mahnstufe": dunning_counts[inv.name],
         "empf_vorlage": recommendations[dunning_counts[inv.name]],
         "brief_anlass_zahlung": evidence.get(inv.name),
+        "brief_forderungsart": claims.get(inv.name),
     } for inv in invoices]
 
     history = frappe.get_list(
@@ -496,7 +552,8 @@ def _build_mieter(customer: str, *, with_letter_evidence: bool = False) -> dict 
         "name": cust.customer_name,
         "anrede": "Sehr geehrte Damen und Herren,",
         "adresse": [cust.customer_name],
-        **_tenancy_location(customer, with_rent_type=with_letter_evidence),
+        **apartment_location(tenancy.wohnung if tenancy else None),
+        "brief_anlass_miete": _contract_rent_type(contract, today) if contract else None,
         "kostenstelle": "",
         "email": getattr(cust, "email_id", "") or "",
         "verbrauchertyp": "gewerbe" if cust.customer_type == "Company" else "privat",
@@ -507,17 +564,12 @@ def _build_mieter(customer: str, *, with_letter_evidence: bool = False) -> dict 
     }
 
 
-def _tenancy_location(customer: str, *, with_rent_type: bool = False) -> dict:
-    """Readable property and unit of the Customer's one tenancy (never its IDs)."""
+def _customer_tenancy(customer: str):
+    """Resolve the only contract and apartment assigned to this Customer."""
     contracts = frappe.get_all("Mietvertrag", filters={"kunde": customer}, fields=["name", "wohnung"], limit_page_length=2)
     if len(contracts) > 1:
         frappe.throw(_("Customer {0} ist mehreren Mietverträgen zugeordnet; die Mahnungsanschrift ist nicht eindeutig.").format(customer), frappe.ValidationError)
-    location = apartment_location(contracts[0].wohnung if contracts else None)
-    if with_rent_type and contracts:
-        contract = frappe.get_doc("Mietvertrag", contracts[0].name)
-        if contract.has_permission("read") and contract.wohnung:
-            location["brief_anlass_miete"] = _contract_rent_type(contract, nowdate())
-    return location
+    return contracts[0] if contracts else None
 
 
 def _history_entry(dunning_name: str) -> dict:

@@ -91,9 +91,9 @@ test("links keep only explicitly selected unpaid invoices, including names with 
 test("letter rules use only the selected evidence and never break ties", () => {
   const { letterRecommendationFor, selectedOpenInvoices } = sandbox.window.MAHN_ADAPTER;
   const regular = { brief_anlass_miete: "standard", posten: [
-    { beleg: "OPEN", brief_anlass_zahlung: "offen" },
-    { beleg: "PART", brief_anlass_zahlung: "teilzahlung" },
-    { beleg: "UNKNOWN", brief_anlass_zahlung: null },
+    { beleg: "OPEN", brief_forderungsart: "miete", brief_anlass_zahlung: "offen" },
+    { beleg: "PART", brief_forderungsart: "miete", brief_anlass_zahlung: "teilzahlung" },
+    { beleg: "UNKNOWN", brief_forderungsart: "miete", brief_anlass_zahlung: null },
   ] };
   const stepped = { ...regular, brief_anlass_miete: "staffelmiete" };
   const rules = { standard: "Standard", teilzahlung: "Partial", staffelmiete: "Stepped" };
@@ -146,4 +146,28 @@ test("preview, draft and final letter send the same explicit template to the ser
   await actions.previewDunning({ ...payload, serienbriefVorlage: null });
   await actions.createDunning({ ...payload, serienbriefVorlage: null, finalize: false });
   assert.deepEqual(calls.slice(-2).map((call) => call.args.serienbrief_vorlage), [null, null]);
+});
+
+test("only homogeneous proven claims can trigger a letter recommendation", () => {
+  const { letterRecommendationFor } = sandbox.window.MAHN_ADAPTER;
+  const tenant = {
+    brief_anlass_miete: "staffelmiete",
+    posten: [
+      { beleg: "RENT", brief_forderungsart: "miete", brief_anlass_zahlung: "offen" },
+      { beleg: "BK", brief_forderungsart: "bk_nachzahlung", brief_anlass_zahlung: "teilzahlung" },
+      { beleg: "HK", brief_forderungsart: "hk_nachzahlung" },
+      { beleg: "OTHER", brief_forderungsart: "sonstige" },
+      { beleg: "LEGACY", brief_anlass_zahlung: "teilzahlung", bez: "Staffelmiete" },
+    ],
+  };
+  const rentRules = { staffelmiete: "Staffelbrief", teilzahlung: "Mietteilzahlung" };
+  const choose = (ids, rules = rentRules) => letterRecommendationFor(tenant, new Set(ids), rules);
+  assert.equal(choose(["RENT"]).name, "Staffelbrief");
+  assert.match(choose(["BK"]).hint, /Betriebskosten-Nachforderung/);
+  assert.equal(choose(["BK"], { ...rentRules, bk_nachzahlung: "BK-Brief" }).name, "BK-Brief");
+  assert.equal(choose(["HK"], { ...rentRules, hk_nachzahlung: "HK-Brief" }).name, "HK-Brief");
+  assert.equal(choose(["RENT", "BK"]).name, undefined);
+  assert.equal(choose(["BK", "HK"], { bk_nachzahlung: "BK-Brief", hk_nachzahlung: "HK-Brief" }).name, undefined);
+  assert.equal(choose(["LEGACY"]).name, undefined);
+  assert.match(choose(["OTHER"]).hint, /sonstige Forderungen/);
 });

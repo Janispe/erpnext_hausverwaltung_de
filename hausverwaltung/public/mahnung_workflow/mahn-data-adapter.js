@@ -32,29 +32,43 @@
   function letterRecommendationFor(mieter, selected, rules) {
     const invoices = (mieter?.posten || []).filter((row) => selected.has(row.beleg));
     if (!invoices.length) return { hint: "Wählen Sie mindestens einen offenen Posten aus." };
-    if (!Object.keys(rules).length) return { hint: "Keine Briefregeln eingerichtet. Bitte wählen Sie eine Vorlage." };
+    const kinds = new Set(invoices.map((row) => row.brief_forderungsart));
+    const manual = (reason) => ({ hint: `${reason} Bitte wählen Sie eine Vorlage.` });
+    if (kinds.size > 1 || kinds.has("gemischt")) {
+      return manual("Die Auswahl enthält unterschiedliche oder nicht eindeutig zugeordnete Forderungen.");
+    }
+
+    const [kind] = kinds;
+    const settlement = { bk_nachzahlung: "Betriebskosten", hk_nachzahlung: "Heizkosten" }[kind];
+    if (settlement) {
+      return rules[kind]
+        ? { name: rules[kind], hint: `Die ausgewählten Rechnungen sind Nachforderungen aus der ${settlement}abrechnung.` }
+        : manual(`Für die ${settlement}-Nachforderung ist keine passende Briefvorlage verfügbar.`);
+    }
+    if (kind === "sonstige") return manual("Für sonstige Forderungen ist keine automatische Briefempfehlung eingerichtet.");
+    if (kind !== "miete") return manual("Die Forderungsart der ausgewählten Rechnungen ist nicht eindeutig belegt.");
 
     const payments = new Set(invoices.map((row) => row.brief_anlass_zahlung));
     if (payments.size !== 1 || payments.has(null) || payments.has(undefined) || !mieter.brief_anlass_miete) {
-      return { hint: "Die ausgewählten Posten oder Vertragsdaten sind gemischt oder nicht eindeutig. Bitte wählen Sie eine Vorlage." };
+      return { hint: "Die Zahlungsstände der Mietforderungen oder die Mietkonditionen sind gemischt oder nicht eindeutig. Bitte wählen Sie eine Vorlage." };
     }
 
     const partial = payments.has("teilzahlung");
     const stepped = mieter.brief_anlass_miete === "staffelmiete";
     const matches = [];
     if (partial && rules.teilzahlung) {
-      matches.push({ name: rules.teilzahlung, reason: "Für alle ausgewählten Rechnungen sind Teilzahlungen gebucht." });
+      matches.push({ name: rules.teilzahlung, reason: "Für alle ausgewählten Mietrechnungen sind Teilzahlungen gebucht." });
     }
     if (stepped && rules.staffelmiete) {
-      matches.push({ name: rules.staffelmiete, reason: "Im Mietvertrag sind künftige Mietstaffeln erfasst." });
+      matches.push({ name: rules.staffelmiete, reason: "Die ausgewählten Rechnungen betreffen laufende Miete. Im Mietvertrag sind künftige Mietstaffeln erfasst." });
     }
     if (!partial && !stepped && rules.standard) {
-      matches.push({ name: rules.standard, reason: "Alle ausgewählten Rechnungen sind vollständig offen und die Monatsmiete ist gleichbleibend." });
+      matches.push({ name: rules.standard, reason: "Alle ausgewählten Mietrechnungen sind vollständig offen und die Monatsmiete ist gleichbleibend." });
     }
     if (matches.length > 1) {
       return { hint: "Mehrere Briefregeln treffen zu: Teilzahlung und Staffelmiete. Bitte wählen Sie eine Vorlage." };
     }
-    if (!matches.length) return { hint: "Für diesen Anlass ist keine Briefregel eingerichtet. Bitte wählen Sie eine Vorlage." };
+    if (!matches.length) return { hint: "Für diesen Mietanlass ist keine passende Briefvorlage verfügbar. Bitte wählen Sie eine Vorlage." };
     const [{ name, reason }] = matches;
     return { name, hint: reason };
   }

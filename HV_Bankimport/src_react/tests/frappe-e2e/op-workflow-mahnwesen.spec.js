@@ -289,7 +289,7 @@ function benchPython(script) {
 	}
 }
 
-function seedRealDunning(runId, dueDate = "2026-05-15") {
+function seedRealDunning(runId, dueDate = "2026-05-15", rent = false) {
 	// Adapt the legacy fixture to current ERPNext autonaming and the 1:1 lease
 	// invariant. These replacements are scoped to this one bench process.
 	return benchPython(`import frappe, json
@@ -334,6 +334,10 @@ customer = own_customer(run_id)
 income_account = fixtures._ensure_income_account(company)
 receivable_account = fixtures._ensure_receivable_account(company)
 item_code = fixtures._ensure_test_item(company, income_account)
+if ${rent ? "True" : "False"}:
+    if not frappe.db.exists("Item", "Miete"):
+        frappe.copy_doc(frappe.get_doc("Item", item_code)).update({"item_code": "Miete", "item_name": "Miete"}).insert()
+    item_code = "Miete"
 template = fixtures._ensure_serienbrief_vorlage(run_id)
 dunning_type = current_dunning_type(company, income_account, cost_center.name, template)
 invoice = frappe.get_doc({"doctype":"Sales Invoice","company":company,"customer":customer,"wohnung":extra["wohnung"],"cost_center":cost_center.name,"set_posting_time":1,"posting_date":"2026-05-01","due_date":${JSON.stringify(dueDate)},"debit_to":receivable_account,"currency":frappe.db.get_value("Company",company,"default_currency") or "EUR","ignore_default_payment_terms_template":1,"remarks":"HV UI Mahnwesen Real " + run_id + " [MV:" + extra["mietvertrag"] + "]","items":[{"item_code":item_code,"item_name":item_code,"description":"HV UI Mahnwesen Real " + run_id,"qty":1,"rate":123.45,"income_account":income_account,"cost_center":cost_center.name,"wohnung":extra["wohnung"]}]})
@@ -991,7 +995,7 @@ finally:
 	}
 });
 
-const recommendationFields = ["mahnung_brief_standard", "mahnung_brief_teilzahlung", "mahnung_brief_staffelmiete"];
+const recommendationFields = ["mahnung_brief_standard", "mahnung_brief_teilzahlung", "mahnung_brief_staffelmiete", "mahnung_brief_bk_nachzahlung"];
 
 function setRecommendationLetters(letters) {
 	return benchPython(`import frappe, json
@@ -1038,6 +1042,7 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 	const runId = `HV104${Date.now()}`;
 	const fixtures = [];
 	const payments = [];
+	let additionalInvoices = [];
 	let previousLetters;
 	const letter = () => page.getByLabel("Briefvorlage für diesen Fall");
 	const account = page.locator(".mh-var-grid .mh-field", { hasText: "Empfänger-IBAN" }).locator("input");
@@ -1064,10 +1069,11 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 	try {
 		benchPython("import frappe\nassert frappe.conf.hv_disposable_test_site");
 		for (const day of [15, 16, 17]) {
-			fixtures.push(seedRealDunning(`${runId}-${day}`, `2026-05-${day}`));
+			fixtures.push(seedRealDunning(`${runId}-${day}`, `2026-05-${day}`, true));
 		}
 		const [standard, partial, ambiguous] = fixtures;
-		previousLetters = setRecommendationLetters(fixtures.map((fixture) => fixture.serienbrief_vorlage));
+		const templates = fixtures.map((fixture) => fixture.serienbrief_vorlage);
+		previousLetters = setRecommendationLetters([...templates, null]);
 		benchPython(`import frappe, json
 from frappe.utils import add_years, nowdate
 lease = frappe.get_doc("Mietvertrag", ${JSON.stringify(ambiguous.mietvertrag)})
@@ -1085,10 +1091,60 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
         doc.variablen_werte = json.dumps({"kontonummer": {"value": "TEST-IBAN-STANDARD"}})
     doc.save()
 frappe.db.commit()`);
+		additionalInvoices = benchPython(`import frappe, json
+from hausverwaltung.cypress_fixtures import _ensure_test_item
+assert frappe.conf.hv_disposable_test_site
+source = frappe.get_doc("Sales Invoice", ${JSON.stringify(ambiguous.sales_invoice)})
+lease = frappe.get_doc("Mietvertrag", ${JSON.stringify(ambiguous.mietvertrag)})
+assert frappe.get_all("Mietvertrag", filters={"kunde": source.customer}, pluck="name") == [lease.name]
+assert source.wohnung == lease.wohnung
+legacy_item = _ensure_test_item(source.company, source.items[0].income_account)
+if not frappe.db.exists("Item", "BK Nachzahlung"):
+    frappe.copy_doc(frappe.get_doc("Item", legacy_item)).update({"item_code": "BK Nachzahlung", "item_name": "BK Nachzahlung"}).insert()
+names = []
+for item in ("BK Nachzahlung", legacy_item):
+    invoice = frappe.copy_doc(source)
+    invoice.items[0].update({"item_code": item, "item_name": item, "description": "Miete und Staffelmiete"})
+    invoice.update({"mietabrechnung_id": None, "remarks": "Staffelmiete, wiederholt verspätet", "set_posting_time": 1})
+    invoice.insert()
+    invoice.submit()
+    names.append(invoice.name)
+frappe.db.commit()
+print(json.dumps(names))`);
+		const [settlement, legacy] = additionalInvoices;
+		await login(page);
+		const openInvoice = async (invoice) => {
+			await page.goto(`/app/mahnung-workflow?${new URLSearchParams({ party: ambiguous.customer, invoice })}`);
+			await expect(page.locator(".mh-tenant-select")).toHaveValue(ambiguous.customer);
+		};
+		const selectInvoice = (name) => page.getByRole("checkbox", { name: `${name} auswählen`, exact: true });
+
+		await openInvoice(ambiguous.sales_invoice);
+		await expect(recommendation()).toContainText(ambiguous.serienbrief_vorlage);
+		await openInvoice(settlement);
+		await expect(page.getByText(/Betriebskosten-Nachforderung ist keine passende Briefvorlage/)).toBeVisible();
+		await expect(recommendation()).toHaveCount(0);
+
+		setRecommendationLetters([...templates, standard.serienbrief_vorlage]);
+		await openInvoice(settlement);
+		await expect(recommendation()).toContainText(standard.serienbrief_vorlage);
+		await letter().selectOption(partial.serienbrief_vorlage);
+		await selectInvoice(ambiguous.sales_invoice).check();
+		await expect(page.getByText(/unterschiedliche oder nicht eindeutig zugeordnete Forderungen/)).toBeVisible();
+		await expect(recommendation()).toHaveCount(0);
+		await expect(letter()).toHaveValue(partial.serienbrief_vorlage);
+
+		payments.push(bookDunningTestPayment({ sales_invoice: legacy }, 20));
+		await openInvoice(legacy);
+		await expect(page.getByText(/Forderungsart der ausgewählten Rechnungen ist nicht eindeutig belegt/)).toBeVisible();
+		await expect(recommendation()).toHaveCount(0);
+		payments.push(bookDunningTestPayment({ sales_invoice: settlement }, 20));
+		await openInvoice(settlement);
+		await expect(recommendation()).toContainText(standard.serienbrief_vorlage);
+
 		payments.push(bookDunningTestPayment(partial, 20));
 		payments.push(bookDunningTestPayment(ambiguous, 20));
 
-		await login(page);
 		await chooseInvoices([standard]);
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(standard.customer);
 		await expect(page.getByText(/vollständig offen und die Monatsmiete/)).toBeVisible();
@@ -1185,6 +1241,15 @@ frappe.db.commit()`);
 			benchPython(`import frappe
 payment = frappe.get_doc("Payment Entry", ${JSON.stringify(payment)})
 payment.cancel()
+frappe.db.commit()`);
+		}
+		if (additionalInvoices.length) {
+			benchPython(`import frappe
+assert frappe.conf.hv_disposable_test_site
+for name in ${JSON.stringify(additionalInvoices)}:
+    invoice = frappe.get_doc("Sales Invoice", name)
+    invoice.cancel()
+    frappe.delete_doc("Sales Invoice", name)
 frappe.db.commit()`);
 		}
 		for (const fixture of fixtures.reverse()) cleanupRealDunning(fixture);
