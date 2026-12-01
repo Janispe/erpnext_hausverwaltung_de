@@ -7,7 +7,7 @@ def execute():
             "fieldname": "hv_dispatch",
             "label": "Mahnversand",
             "fieldtype": "Long Text",
-            "insert_after": "hv_serienbrief_werte",
+            "insert_after": "dunning_type",
             "hidden": 1,
             "read_only": 1,
             "no_copy": 1,
