@@ -5,6 +5,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.client import get as get_standard_document
+from frappe.desk.form.load import get_communication_data
 from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.email.doctype.email_queue import email_queue as email_queue_module
 from frappe.email.doctype.email_queue.email_queue import EmailQueue, SendMailContext
@@ -13,6 +15,7 @@ from frappe.utils import add_days, nowdate
 
 from hausverwaltung.hausverwaltung.overrides import test_payment_dimensions_integration as payment_tests
 from hausverwaltung.hausverwaltung.page.mahnung_workflow import mahnung_workflow
+from hausverwaltung.hausverwaltung.patches.post_model_sync import protect_dunning_dispatch_evidence
 from hausverwaltung.hausverwaltung.utils import test_dunning_installments_integration as installment_tests
 
 
@@ -610,6 +613,22 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		self.assertEqual(archived["email_sent_to"], selected)
 		self.assertIsNone(archived["email_queue"])
 
+		# Simulate a pre-migration Communication and check that its archived status survives.
+		dispatch = frappe.parse_json(frappe.db.get_value("Dunning", dunning, "hv_dispatch"))
+		dispatch.pop("communication_message_id")
+		frappe.db.set_value("Dunning", dunning, "hv_dispatch", frappe.as_json(dispatch))
+		frappe.db.set_value("Communication", queue.communication, "recipients", ", ".join(selected))
+		communication = frappe.get_doc("Communication", queue.communication)
+		communication.append("timeline_links", {
+			"link_doctype": "Customer", "link_name": other.kunde,
+		}).db_insert()
+		with patch.object(protect_dunning_dispatch_evidence, "ensure_dispatch_fields"):
+			protect_dunning_dispatch_evidence.execute()
+			protect_dunning_dispatch_evidence.execute()
+		self.assertFalse(frappe.db.get_value("Communication", queue.communication, "recipients"))
+		self.assertNotIn(queue.communication, {entry.name for entry in get_communication_data("Customer", other.kunde)})
+		self.assertEqual(mahnung_workflow.get_dunning_detail(dunning)["email_sent_to"], selected)
+
 	def test_explicit_shared_contact_is_scoped_to_each_readable_contract(self):
 		first_invoice = self._invoice()
 		company, cost_center, _, flat, other = payment_tests.fixture(auto_customer=True)
@@ -669,7 +688,9 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 				mahnung_workflow.create_dunning(**first_args, kanal="E-Mail", email_recipients=[shared])
 			queue_mail.assert_not_called()
 			partner.db_insert()
-			first_result = mahnung_workflow.create_dunning(**first_args, kanal="E-Mail", email_recipients=[shared])
+			first_result = mahnung_workflow.create_dunning(
+				**first_args, kanal="E-Mail", email_recipients=[shared, legacy],
+			)
 			second_result = mahnung_workflow.create_dunning(
 				**second_args, kanal="E-Mail", email_recipients=[shared, other_only],
 			)
@@ -677,7 +698,7 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		self.assertEqual(queue_mail.call_count, 2)
 
 		for result, invoice, recipients in (
-			(first_result, first_invoice, {shared}), (second_result, second_invoice, {shared, other_only}),
+			(first_result, first_invoice, {shared, legacy}), (second_result, second_invoice, {shared, other_only}),
 		):
 			dunning = frappe.get_doc("Dunning", result["dunning"])
 			queue = frappe.get_doc("Email Queue", result["email_queue"])
@@ -685,7 +706,18 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			self.assertEqual({row.sales_invoice for row in dunning.overdue_payments}, {invoice.name})
 			self.assertEqual(queue.reference_name, dunning.name)
 			self.assertEqual({row.recipient for row in queue.recipients}, recipients)
+			evidence = [row for row in get_communication_data("Dunning", dunning.name) if row.name == queue.communication]
+			self.assertEqual(len(evidence), 1)
+			self.assertFalse(evidence[0].recipients)
+			self.assertFalse(frappe.db.exists("Communication Link", {"parent": queue.communication}))
 			queue.update_status("Error", error="synthetic failure")
+
+		for customer, foreign, foreign_address in (
+			(first_invoice.customer, second_result, other_only), (second_invoice.customer, first_result, legacy),
+		):
+			timeline = get_communication_data("Customer", customer)
+			self.assertNotIn(foreign["dunning"], {row.reference_name for row in timeline})
+			self.assertNotIn(foreign_address, frappe.as_json(timeline))
 
 		role = frappe.get_doc({"doctype": "Role", "role_name": self.point}).insert()
 		for doctype in ("Sales Invoice", "Dunning", "Customer", "Mietvertrag", "Wohnung"):
@@ -717,6 +749,10 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			detail = mahnung_workflow.get_dunning_detail(first_result["dunning"])
 			self.assertEqual(detail["email_recipients"], [])
 			self.assertFalse(detail["can_retry_email"])
+			standard = get_standard_document("Dunning", first_result["dunning"])
+			self.assertFalse(standard.get("hv_dispatch"))
+			self.assertNotIn(shared, frappe.as_json(standard))
+			self.assertNotIn(legacy, frappe.as_json(standard))
 			with self.assertRaisesRegex(frappe.ValidationError, "fehlt eine gültige"):
 				mahnung_workflow.retry_dunning_email(first_result["dunning"])
 			with self.assertRaisesRegex(frappe.ValidationError, "fehlt eine gültige"):

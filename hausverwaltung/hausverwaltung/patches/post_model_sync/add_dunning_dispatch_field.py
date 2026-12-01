@@ -8,6 +8,7 @@ def execute():
             "label": "Mahnversand",
             "fieldtype": "Long Text",
             "insert_after": "dunning_type",
+            "permlevel": 1,
             "hidden": 1,
             "read_only": 1,
             "no_copy": 1,

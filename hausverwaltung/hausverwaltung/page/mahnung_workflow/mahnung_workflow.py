@@ -741,6 +741,7 @@ def create_dunning(
         "pdf": pdf_file.file_url,
         "email_queue": queue.name if queue else None,
         "communication": queue.communication if queue else None,
+        "communication_message_id": queue.message_id if queue else None,
     }))
 
     dispatch = _dispatch_details(doc)
@@ -1031,6 +1032,8 @@ def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes):
     )
     if not getattr(queue_doc, "name", None) or {row.recipient for row in queue_doc.recipients} != set(recipients):
         frappe.throw(_("Die Warteschlange konnte die bestätigte Empfängerliste nicht übernehmen. Bitte prüfen Sie Versandkonto und Abmeldungen."))
+    # Frappe maps address fields to Contacts and their Customer timelines.
+    # Keep the Communication as a status record on the referenced Dunning.
     communication = frappe.get_doc({
         "doctype": "Communication",
         "communication_type": "Communication",
@@ -1039,8 +1042,6 @@ def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes):
         "delivery_status": "Scheduled",
         "subject": subject,
         "content": message,
-        "sender": queue_doc.sender,
-        "recipients": ", ".join(recipients),
         "message_id": queue_doc.message_id,
         "reference_doctype": "Dunning",
         "reference_name": doc.name,
@@ -1091,8 +1092,8 @@ def _dispatch_details(doc) -> dict:
     elif dispatch.get("communication") and not frappe.db.exists("Email Queue", dispatch.get("email_queue")):
         evidence = frappe.db.get_value("Communication", {
             "name": dispatch["communication"], "reference_doctype": "Dunning", "reference_name": doc.name,
-        }, ["delivery_status", "recipients"], as_dict=True)
-        if evidence and {address.strip() for address in (evidence.recipients or "").split(",")} == set(dispatch["recipients"]):
+        }, ["delivery_status", "message_id", "recipients"], as_dict=True)
+        if evidence and _matches_dispatch_evidence(dispatch, evidence):
             if evidence.delivery_status == "Sent":
                 status = _("E-Mail versendet")
                 sent_to = dispatch["recipients"]
@@ -1119,6 +1120,12 @@ def _dispatch_details(doc) -> dict:
         ),
         "pdf": dispatch.get("pdf"),
     }
+
+
+def _matches_dispatch_evidence(dispatch, evidence) -> bool:
+    if "communication_message_id" in dispatch:
+        return evidence.message_id == dispatch["communication_message_id"]
+    return {address.strip() for address in (evidence.recipients or "").split(",")} == set(dispatch["recipients"])
 
 
 def _dispatch_document_links(doc, amount, dispatch) -> list[dict]:
