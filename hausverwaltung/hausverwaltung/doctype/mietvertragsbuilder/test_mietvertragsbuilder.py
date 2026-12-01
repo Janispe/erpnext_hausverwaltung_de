@@ -465,6 +465,31 @@ class TestMietvertragsbuilder(unittest.TestCase):
 
 			missing_disk_file_doc.check_permission.assert_called_once_with("read")
 
+	def _setup_builder_test_roles(self, suffix: str) -> tuple[str, str]:
+		from frappe.permissions import add_permission, update_permission_property
+
+		exporter_role = f"MVB Exporter {suffix}"
+		reader_role = f"MVB Reader {suffix}"
+		for role_name in (exporter_role, reader_role):
+			frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(ignore_permissions=True)
+
+		add_permission("Mietvertragsbuilder", exporter_role, 0, ptype="read")
+		for ptype in ("read", "write", "create"):
+			update_permission_property("Mietvertragsbuilder", exporter_role, 0, ptype, 1)
+
+		add_permission("File", exporter_role, 0, ptype="read")
+		for ptype in ("read", "write", "create"):
+			update_permission_property("File", exporter_role, 0, ptype, 1)
+
+		add_permission("Mietvertragsbuilder", reader_role, 0, ptype="read")
+		update_permission_property("Mietvertragsbuilder", reader_role, 0, "read", 1)
+		update_permission_property("Mietvertragsbuilder", reader_role, 0, "write", 0)
+		update_permission_property("Mietvertragsbuilder", reader_role, 0, "create", 0)
+
+		frappe.clear_cache(doctype="Mietvertragsbuilder")
+		frappe.clear_cache(doctype="File")
+		return exporter_role, reader_role
+
 	def test_second_builder_cannot_read_private_generated_pdf_with_private_annex(self) -> None:
 		suffix = frappe.generate_hash(length=8)
 		savepoint = f"mvb_privacy_{suffix}"
@@ -473,6 +498,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 		created_files: list[str] = []
 		try:
 			frappe.set_user("Administrator")
+			exporter_role, reader_role = self._setup_builder_test_roles(suffix)
 			user_a = frappe.get_doc({
 				"doctype": "User",
 				"email": f"mvb-a-{suffix}@example.invalid",
@@ -480,7 +506,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				"user_type": "System User",
 				"enabled": 1,
 				"send_welcome_email": 0,
-				"roles": [{"role": "System Manager"}],
+				"roles": [{"role": exporter_role}],
 			}).insert(ignore_permissions=True)
 			user_b = frappe.get_doc({
 				"doctype": "User",
@@ -489,7 +515,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				"user_type": "System User",
 				"enabled": 1,
 				"send_welcome_email": 0,
-				"roles": [{"role": "System Manager"}],
+				"roles": [{"role": reader_role}],
 			}).insert(ignore_permissions=True)
 
 			frappe.set_user(user_a.name)
@@ -498,7 +524,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				"file_name": f"annex_{suffix}.pdf",
 				"content": _blank_pdf_bytes(),
 				"is_private": 1,
-			}).insert(ignore_permissions=True)
+			}).insert()
 			created_files.append(private_annex.name)
 
 			builder = frappe.get_doc({
@@ -510,7 +536,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 						"link_auty": private_annex.name,
 					}
 				],
-			}).insert(ignore_permissions=True)
+			}).insert()
 
 			with patch.object(
 				mietvertragsbuilder, "_render_html_to_pdf_bytes", return_value=_blank_pdf_bytes()
@@ -523,18 +549,21 @@ class TestMietvertragsbuilder(unittest.TestCase):
 			self.assertFalse(generated_file.attached_to_name)
 			self.assertTrue(generated_file.is_downloadable())
 
-			frappe.set_user("Administrator")
-			frappe.share.add("Mietvertragsbuilder", builder.name, user_b.name, read=1, notify=0)
 			frappe.set_user(user_b.name)
 			self.assertTrue(frappe.has_permission("Mietvertragsbuilder", "read", doc=builder))
+			self.assertFalse(frappe.has_permission("Mietvertragsbuilder", "write", doc=builder))
 			self.assertFalse(frappe.has_permission("File", "read", doc=private_annex))
 			self.assertFalse(generated_file.is_downloadable())
+			with self.assertRaises(frappe.PermissionError):
+				builder.generiere_mietvertrag_pdf()
 		finally:
 			frappe.set_user("Administrator")
 			for fname in created_files:
 				if frappe.db.exists("File", fname):
 					frappe.delete_doc("File", fname, ignore_permissions=True, force=True)
 			frappe.db.rollback(save_point=savepoint)
+			frappe.clear_cache(doctype="Mietvertragsbuilder")
+			frappe.clear_cache(doctype="File")
 			frappe.set_user(original_user)
 
 	def test_export_without_private_annex_is_private_and_blocked_without_builder_read(self) -> None:
@@ -545,6 +574,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 		created_files: list[str] = []
 		try:
 			frappe.set_user("Administrator")
+			exporter_role, reader_role = self._setup_builder_test_roles(suffix)
 			owner_user = frappe.get_doc({
 				"doctype": "User",
 				"email": f"mvb-owner-{suffix}@example.invalid",
@@ -552,7 +582,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				"user_type": "System User",
 				"enabled": 1,
 				"send_welcome_email": 0,
-				"roles": [{"role": "System Manager"}],
+				"roles": [{"role": exporter_role}],
 			}).insert(ignore_permissions=True)
 			reader_user = frappe.get_doc({
 				"doctype": "User",
@@ -561,7 +591,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 				"user_type": "System User",
 				"enabled": 1,
 				"send_welcome_email": 0,
-				"roles": [{"role": "System Manager"}],
+				"roles": [{"role": reader_role}],
 			}).insert(ignore_permissions=True)
 			outsider_user = frappe.get_doc({
 				"doctype": "User",
@@ -583,7 +613,7 @@ class TestMietvertragsbuilder(unittest.TestCase):
 						"link_auty": "",
 					}
 				],
-			}).insert(ignore_permissions=True)
+			}).insert()
 
 			with patch.object(
 				mietvertragsbuilder, "_render_html_to_pdf_bytes", return_value=_blank_pdf_bytes()
@@ -598,19 +628,24 @@ class TestMietvertragsbuilder(unittest.TestCase):
 			self.assertEqual(generated_file.attached_to_name, builder.name)
 			self.assertTrue(generated_file.is_downloadable())
 
-			frappe.set_user("Administrator")
-			frappe.share.add("Mietvertragsbuilder", builder.name, reader_user.name, read=1, notify=0)
 			frappe.set_user(reader_user.name)
 			self.assertTrue(frappe.has_permission("Mietvertragsbuilder", "read", doc=builder))
+			self.assertFalse(frappe.has_permission("Mietvertragsbuilder", "write", doc=builder))
 			self.assertTrue(generated_file.is_downloadable())
+			with self.assertRaises(frappe.PermissionError):
+				builder.generiere_mietvertrag_pdf()
 
 			frappe.set_user(outsider_user.name)
 			self.assertFalse(frappe.has_permission("Mietvertragsbuilder", "read", doc=builder))
 			self.assertFalse(generated_file.is_downloadable())
+			with self.assertRaises(frappe.PermissionError):
+				builder.generiere_mietvertrag_pdf()
 		finally:
 			frappe.set_user("Administrator")
 			for fname in created_files:
 				if frappe.db.exists("File", fname):
 					frappe.delete_doc("File", fname, ignore_permissions=True, force=True)
 			frappe.db.rollback(save_point=savepoint)
+			frappe.clear_cache(doctype="Mietvertragsbuilder")
+			frappe.clear_cache(doctype="File")
 			frappe.set_user(original_user)
