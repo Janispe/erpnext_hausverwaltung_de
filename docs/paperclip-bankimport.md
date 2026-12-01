@@ -12,7 +12,7 @@ Die Prüfer entscheiden dort über „Übernehmen & buchen“.
    eigene Routine zuweisen. Die Routine erhält zwei Textvariablen,
    `import_name` und `dispatch_id`. Beide Variablen in den Routine-Anweisungen
    referenzieren. Für die Parallelitätsrichtlinie getrennte Aufträge zulassen
-   (`always_create`). Die Routine erhält einen aktiven `app_webhook`-Trigger.
+   (`always_enqueue`). Die Routine erhält einen aktiven `app_webhook`-Trigger.
 2. Einen separaten ERPNext-Systembenutzer mit `HV Proposal Agent` und Leserechten
    auf die vorgesehenen Bankimporte, Konten, frühere Buchungen und Belege anlegen.
    Die Benutzerberechtigungen auf die vorgesehenen Firmen und Dokumente

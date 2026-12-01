@@ -152,8 +152,10 @@ def _check_import(import_name, permission):
 
 @frappe.whitelist(methods=["POST"])
 def retry(import_name, dispatch_id):
+	from . import frappe_service as core
+
 	doc = _check_import(import_name, "write")
-	if not enabled() or "HV Proposal Agent" in frappe.get_roles():
+	if not enabled() or core.AGENT in core.roles_of():
 		raise frappe.PermissionError
 	job = _latest(import_name, lock=True)
 	if not job or job.name != dispatch_id or job.status != "Delivery Error" or not _matches(job, doc):

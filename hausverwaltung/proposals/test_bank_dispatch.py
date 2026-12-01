@@ -78,7 +78,12 @@ class TestBankDispatch(unittest.TestCase):
 		def parse():
 			with _connection(site, sites_path, config):
 				barrier.wait(timeout=10)
-				result = parse_csv(name)
+				try:
+					result = parse_csv(name)
+				except frappe.QueryDeadlockError:
+					# MariaDB CHECKREAD can reject the concurrent request.
+					# Its request transaction is rolled back on exit.
+					return None
 				frappe.db.commit()
 				return result["count"]
 
@@ -103,10 +108,14 @@ class TestBankDispatch(unittest.TestCase):
 			barrier = Barrier(2)
 			with ThreadPoolExecutor(2) as pool:
 				futures = [pool.submit(parse) for _ in range(2)]
-				self.assertEqual([future.result(timeout=30) for future in futures], [2, 2])
-
+				counts = [future.result(timeout=30) for future in futures]
+			self.assertIn(2, counts)
+			self.assertTrue(all(count in {2, None} for count in counts))
 			[job_id] = jobs()
 			rows = saved_rows()
+			self.assertEqual(parse_csv(name)["count"], 2)
+			frappe.db.commit()
+			self.assertEqual([row.name for row in saved_rows()], [row.name for row in rows])
 			frappe.db.set_value("Bankauszug Import", name, "saldo_laut_csv", 123)
 			frappe.db.commit()
 			self.assertEqual(jobs(), [job_id])
@@ -172,12 +181,6 @@ class TestBankDispatch(unittest.TestCase):
 			self.assertEqual(overview["import"]["ki"]["counts"]["none"], 1)
 			self.assertFalse(any(row["paymentDocument"] for row in overview["rows"]))
 
-			frappe.db.set_value("Bankauszug Import", name, "csv_file", self._file(HEADER))
-			self.assertEqual(parse_csv(name)["count"], 0)
-			frappe.db.commit()
-			self.assertEqual(jobs(), [job_id])
-			self.assertEqual(dispatch.status(name), {})
-
 			frappe.db.set_value("Bankauszug Import", name, "csv_file", self._file(CSV.replace("17,00", "18,00")))
 			self.assertEqual(parse_csv(name)["count"], 2)
 			frappe.db.commit()
@@ -185,6 +188,15 @@ class TestBankDispatch(unittest.TestCase):
 			self.assertNotEqual(dispatch.status(name)["name"], job_id)
 			with self.assertRaises(frappe.ValidationError):
 				dispatch.check_package(agent, frappe.get_doc("Bankauszug Import", name), package)
+
+			frappe.db.set_value("Bankauszug Import", name, "csv_file", self._file(HEADER))
+			self.assertEqual(parse_csv(name)["count"], 0)
+			frappe.db.commit()
+			self.assertEqual(len(jobs()), 2)
+			self.assertEqual(dispatch.status(name), {})
+			with patch.object(dispatch.requests, "post") as post:
+				dispatch.deliver_jobs()
+				post.assert_not_called()
 
 	@staticmethod
 	def _file(content):
