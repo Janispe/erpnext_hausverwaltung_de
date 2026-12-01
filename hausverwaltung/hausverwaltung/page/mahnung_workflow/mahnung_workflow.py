@@ -119,7 +119,7 @@ def _absender() -> dict:
 
 
 def _serienbrief_variable_metadata(template_name: str | None) -> dict[str, dict]:
-    """Return declared types and descriptions for a Serienbrief template."""
+    """Return declared fields and their default values for a Serienbrief template."""
     if not template_name:
         return {}
     try:
@@ -127,6 +127,7 @@ def _serienbrief_variable_metadata(template_name: str | None) -> dict[str, dict]
     except frappe.DoesNotExistError:
         return {}
 
+    defaults = _parse_variable_values(template.get("variablen_werte"))
     metadata = {}
     for variable in template.get("variables") or []:
         raw_name = (variable.get("variable") or variable.get("label") or "").strip()
@@ -137,10 +138,13 @@ def _serienbrief_variable_metadata(template_name: str | None) -> dict[str, dict]
         if variable_type == "Bool":
             description = re.sub(r"^\s*1\s*=", "Wahr =", description)
             description = re.sub(r"^\s*0\s*=", "Falsch =", description)
-        metadata[frappe.scrub(raw_name)] = {
+        name = frappe.scrub(raw_name)
+        default = defaults.get(name)
+        metadata[name] = {
             "label": variable.get("label") or raw_name,
             "type": variable_type,
             "desc": description,
+            "default": default.get("value") if isinstance(default, dict) else default,
         }
     return metadata
 
@@ -195,15 +199,11 @@ def _load_briefvorlagen() -> list[dict]:
     )
     letters = []
     for name in names:
-        template = frappe.get_cached_doc("Serienbrief Vorlage", name)
-        defaults = _parse_variable_values(template.get("variablen_werte"))
         fields = []
         for variable, metadata in _serienbrief_variable_metadata(name).items():
             if metadata["type"] not in {"Bool", "Datum", "String", "Text", "Zahl"}:
                 continue
-            entry = defaults.get(variable)
-            value = entry.get("value") if isinstance(entry, dict) else entry
-            fields.append({"name": variable, **metadata, "default": value})
+            fields.append({"name": variable, **metadata})
         letters.append({"name": name, "variablen": fields, "variablenbelegungen": _serienbrief_variable_assignments(name)})
     return letters
 
@@ -248,10 +248,11 @@ def _contract_rent_type(contract, today: str) -> str | None:
     dates = [getdate(row.von) for row in monthly if row.von and flt(row.miete) > 0]
     if len(dates) != len(monthly):
         return None
+    first_effective = max((date for date in dates if date <= start), default=start)
     prices = sorted(
         (effective_from, flt(row.miete))
         for effective_from, row in zip(dates, monthly)
-        if effective_from >= start and (not end or effective_from <= end)
+        if effective_from >= first_effective and (not end or effective_from <= end)
     )
     if len({date for date, _ in prices}) != len(prices):
         return None
@@ -326,6 +327,10 @@ def _load_vorlagen() -> list[dict]:
             },
             {"name": "kontonummer", "type": "String", "default": _absender().get("iban") or "", "desc": "Empfänger-IBAN"},
         ]
+        for field in variablen:
+            default = variable_metadata.get(field["name"], {}).get("default")
+            if default is not None:
+                field["default"] = default
         werte_rows = []
         if has_serienbrief_werte:
             try:
@@ -361,7 +366,7 @@ def _load_vorlagen() -> list[dict]:
                     "name": variable,
                     "label": metadata.get("label") or variable,
                     "type": metadata.get("type") or "String",
-                    "default": "",
+                    "default": metadata["default"] if metadata["default"] is not None else "",
                     "desc": metadata.get("desc") or variable,
                 }
             )

@@ -96,6 +96,37 @@ class TestDunningLetterEvidence(unittest.TestCase):
 		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2027-01-01"))
 		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2025-12-01"))
 
+	def test_rent_already_effective_at_contract_start_remains_part_of_the_schedule(self):
+		contract = frappe._dict(von="2026-02-01", bis="2026-12-31", miete=[
+			frappe._dict(art="Monatlich", von="2025-01-01", miete=750),
+			frappe._dict(art="Monatlich", von="2026-01-01", miete=800),
+			frappe._dict(art="Monatlich", von="2026-07-01", miete=850),
+		])
+		self.assertEqual(mahnung_workflow._contract_rent_type(contract, "2026-06-01"), "staffelmiete")
+		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2026-12-01"))
+		contract.miete.pop()
+		self.assertEqual(mahnung_workflow._contract_rent_type(contract, "2026-12-01"), "standard")
+
+	def test_stage_iban_uses_its_letter_default_unless_the_stage_configures_an_override(self):
+		template = frappe._dict(
+			variables=[{"variable": "kontonummer", "variable_type": "String"}],
+			variablen_werte='{"kontonummer": {"value": "TEMPLATE-IBAN"}}',
+		)
+		stage = frappe._dict(name="stage", hv_serienbrief_vorlage="letter", dunning_fee=0, rate_of_interest=0)
+		for stage_variables, expected in (([], "TEMPLATE-IBAN"), ([{"variable": "kontonummer", "wert": "STAGE-IBAN"}], "STAGE-IBAN")):
+			with (
+				self.subTest(stage_variables=stage_variables),
+				patch.object(frappe, "get_meta", return_value=MagicMock()),
+				patch.object(frappe, "get_all", return_value=[stage]),
+				patch.object(frappe, "get_cached_doc", side_effect=lambda doctype, name: (
+					template if doctype == "Serienbrief Vorlage" else {"hv_serienbrief_werte": stage_variables}
+				)),
+				patch.object(mahnung_workflow, "_absender", return_value={"iban": "SENDER-IBAN"}),
+			):
+				[loaded] = mahnung_workflow._load_vorlagen()
+				defaults = {variable["name"]: variable["default"] for variable in loaded["variablen"]}
+				self.assertEqual(defaults["kontonummer"], expected)
+
 	def test_reduced_balance_requires_an_active_matching_payment_allocation(self):
 		invoices = [
 			frappe._dict(name=name, company="Synthetic", debit_to="Receivables", currency="EUR",

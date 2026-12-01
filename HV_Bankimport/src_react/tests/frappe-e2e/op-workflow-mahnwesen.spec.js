@@ -1040,6 +1040,7 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 	const payments = [];
 	let previousLetters;
 	const letter = () => page.getByLabel("Briefvorlage für diesen Fall");
+	const account = page.locator(".mh-var-grid .mh-field", { hasText: "Empfänger-IBAN" }).locator("input");
 	const draftButton = () => page.getByRole("button", { name: "Als Draft speichern" });
 	const recommendation = () => page.getByRole("button", { name: /Vorschlag übernehmen/ });
 	const captureLetterChoice = async (filename) => {
@@ -1072,6 +1073,7 @@ from frappe.utils import add_years, nowdate
 lease = frappe.get_doc("Mietvertrag", ${JSON.stringify(ambiguous.mietvertrag)})
 lease.append("miete", {"von": add_years(nowdate(), 1), "miete": 135, "art": "Monatlich"})
 lease.save()
+frappe.db.set_value("Dunning Type", ${JSON.stringify(standard.dunning_type)}, "hv_serienbrief_vorlage", ${JSON.stringify(standard.serienbrief_vorlage)})
 for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.serienbrief_vorlage))}):
     doc = frappe.get_doc("Serienbrief Vorlage", template)
     doc.content = "<p>Briefvariante-" + str(i) + " {{ ansprechpartner }} {{ kontonummer }}</p>"
@@ -1099,18 +1101,22 @@ frappe.db.commit()`);
 		await chooseInvoices(fixtures);
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(standard.customer);
 		await expect(recommendation()).toContainText(standard.serienbrief_vorlage);
+		await recommendation().click();
+		await account.fill("TEST-IBAN-NUR-FALL-1");
 		await page.getByRole("button", { name: "Fall 1 von 3 überspringen" }).click();
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(partial.customer);
+		await expect(letter()).toHaveValue("__choose__");
+		await expect(account).toHaveValue("TEST-IBAN-STANDARD");
 		await expect(page.getByText(/Teilzahlungen gebucht/)).toBeVisible();
 		await expect(recommendation()).toContainText(partial.serienbrief_vorlage);
 		await recommendation().click();
 		await expect(letter()).toHaveValue(partial.serienbrief_vorlage);
-		const account = page.locator(".mh-var-grid .mh-field", { hasText: "Empfänger-IBAN" }).locator("input");
 		await expect(account).toHaveValue("TEST-IBAN-TEILZAHLUNG");
 
 		const previewResponse = page.waitForResponse((response) =>
 			response.url().includes("mahnung_workflow.render_dunning_preview_pdf")
 			&& (response.request().postData() || "").includes("HV104-Fallwert"), { timeout: 15_000 });
+		await expect(letter().locator('option[value=""]')).toContainText(standard.serienbrief_vorlage);
 		await letter().selectOption(standard.serienbrief_vorlage);
 		await expect(account).toHaveValue("TEST-IBAN-STANDARD");
 		await page.locator(".mh-var-grid .mh-field", { hasText: "Ansprechpartner" }).locator("input").fill("HV104-Fallwert");
@@ -1158,7 +1164,7 @@ frappe.db.commit()`);
 		await expect(page.getByText(/Mehrere Briefregeln treffen zu/)).toBeVisible();
 		await expect(recommendation()).toHaveCount(0);
 		await expect(letter()).toHaveValue("__choose__");
-		await expect(account).not.toHaveValue("TEST-IBAN-STANDARD");
+		await expect(account).toHaveValue("TEST-IBAN-STANDARD");
 		await expect(page.locator(".mh-var-grid .mh-field", { hasText: "Ansprechpartner" }).locator("input")).toHaveValue("");
 		await expect(draftButton()).toBeDisabled();
 		await captureLetterChoice("briefregeln-konflikt.png");
