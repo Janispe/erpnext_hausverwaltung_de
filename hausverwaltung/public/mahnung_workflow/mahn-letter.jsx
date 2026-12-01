@@ -8,17 +8,11 @@ function pdfBlobUrlMH(pdfBase64) {
 }
 
 function previewErrorMessageMH(error) {
-  return error?.message
-    || error?._server_messages
-    || "Die PDF-Vorschau konnte nicht erzeugt werden.";
+  return "Die PDF-Vorschau konnte nicht geladen werden."
+    + (error?.message ? " " + error.message : "");
 }
 
 function LetterPreviewMH({ d }) {
-  const [preview, setPreview] = React.useState({ url: "", loading: false, error: "" });
-  const urlRef = React.useRef("");
-  const requestRef = React.useRef(0);
-  const frameRef = React.useRef(null);
-
   const payload = {
     belege: d.posten.map((posten) => posten.beleg),
     dunningType: d.dunningType,
@@ -33,47 +27,45 @@ function LetterPreviewMH({ d }) {
     invoiceRemarks: d.invoiceRemarks,
     dunning: d.dunning,
   };
-  const signature = JSON.stringify(payload);
+  const signature = JSON.stringify([d.mieter.id, d.letterChosen, d.serienbriefVorlage, payload]);
+  return <LetterPreviewRequestMH key={signature} d={d} payload={payload} />;
+}
+
+function LetterPreviewRequestMH({ d, payload }) {
+  const actions = window.MAHN_ACTIONS;
+  const unavailable = !actions?.previewDunning ? "PDF-Vorschau ist in dieser Umgebung nicht verfügbar."
+    : d.dunning ? ""
+    : !payload.belege.length ? "Bitte mindestens einen Posten auswählen."
+    : !d.letterChosen ? "Bitte eine Serienbriefvorlage für die Vorschau auswählen."
+    : !d.serienbriefVorlage ? "Für diese Mahnstufe ist keine Serienbrief-Vorlage hinterlegt."
+    : "";
+  const [preview, setPreview] = React.useState({ url: "", loading: !unavailable, error: unavailable });
+  const urlRef = React.useRef("");
+  const frameRef = React.useRef(null);
 
   React.useEffect(() => {
-    const requestId = ++requestRef.current;
-    if (urlRef.current) URL.revokeObjectURL(urlRef.current);
-    urlRef.current = "";
-    const actions = window.MAHN_ACTIONS;
-    if (!actions?.previewDunning) {
-      setPreview({ url: "", loading: false, error: "PDF-Vorschau ist in dieser Umgebung nicht verfügbar." });
-      return undefined;
-    }
-    if (!d.dunning && (!d.serienbriefVorlage || payload.belege.length === 0)) {
-      setPreview({
-        url: "",
-        loading: false,
-        error: payload.belege.length === 0
-          ? "Bitte mindestens einen Posten auswählen."
-          : "Bitte eine Serienbriefvorlage für die Vorschau auswählen.",
-      });
-      return undefined;
-    }
-
-    setPreview({ url: "", loading: true, error: "" });
-
+    if (unavailable) return undefined;
+    let active = true;
     const timeout = window.setTimeout(async () => {
       try {
         const result = await actions.previewDunning(payload);
-        if (requestRef.current !== requestId) return;
+        if (!active) return;
         if (!result?.pdf_base64) throw new Error("Der Server hat keine PDF-Vorschau geliefert.");
-        const nextUrl = pdfBlobUrlMH(result.pdf_base64);
-        if (urlRef.current) URL.revokeObjectURL(urlRef.current);
-        urlRef.current = nextUrl;
-        setPreview({ url: nextUrl, loading: false, error: "" });
+        urlRef.current = pdfBlobUrlMH(result.pdf_base64);
+        setPreview({ url: urlRef.current, loading: false, error: "" });
       } catch (error) {
-        if (requestRef.current !== requestId) return;
+        if (!active) return;
         setPreview({ url: "", loading: false, error: previewErrorMessageMH(error) });
       }
     }, 900);
 
-    return () => window.clearTimeout(timeout);
-  }, [signature]);
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+      urlRef.current = "";
+    };
+  }, []);
 
   React.useEffect(() => {
     window.MAHN_PREVIEW_PRINT = () => {
@@ -85,10 +77,7 @@ function LetterPreviewMH({ d }) {
       }
     };
     return () => {
-      requestRef.current += 1;
-      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
-      urlRef.current = "";
-      if (window.MAHN_PREVIEW_PRINT) delete window.MAHN_PREVIEW_PRINT;
+      delete window.MAHN_PREVIEW_PRINT;
     };
   }, []);
 
@@ -102,8 +91,8 @@ function LetterPreviewMH({ d }) {
         {preview.loading && <span className="mh-pdf-preview-status">wird aktualisiert …</span>}
       </div>
 
-      {preview.error && !preview.url && (
-        <div className="mh-pdf-preview-error">{preview.error}</div>
+      {preview.error && (
+        <div className="mh-pdf-preview-error" role="status">{preview.error}</div>
       )}
       {preview.loading && !preview.url && (
         <div className="mh-pdf-preview-empty">PDF wird erzeugt …</div>
@@ -116,11 +105,7 @@ function LetterPreviewMH({ d }) {
             src={preview.url}
             title="Vorschau des Mahnungsschreibens"
           />
-          {preview.loading && <div className="mh-pdf-preview-loading">PDF wird neu erzeugt …</div>}
         </div>
-      )}
-      {preview.error && preview.url && (
-        <div className="mh-pdf-preview-error is-inline">{preview.error}</div>
       )}
     </div>
   );

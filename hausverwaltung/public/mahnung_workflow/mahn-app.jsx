@@ -136,6 +136,7 @@ function MahnApp() {
   const vorlageMap = useMemoApp(() => Object.fromEntries(alleVorlagen.map((v) => [v.key, v])), [alleVorlagen]);
   const stage = vorlageMap[vorlageKey] || M.vorlagen[0];
   const [letterName, setLetterName] = useStateApp(null);
+  const letterChosen = letterName !== null;
   const letters = M.briefvorlagen || [];
   const withLetter = (v, name) => window.MAHN_ADAPTER.stageWithLetter(v, letters.find((letter) => letter.name === name));
   const vorlage = withLetter(stage, letterName);
@@ -252,8 +253,12 @@ function MahnApp() {
     setViewEntry(null);
   };
 
-  // Mieterwechsel → alles neu aufsetzen
-  useEffectApp(() => { setupFresh(mieter, { useUrlSelection: true }); }, [mieterId]);
+  useEffectApp(() => { setupFresh(mieter, { useUrlSelection: true }); }, []);
+
+  const selectMieter = (id) => {
+    setMieterId(id);
+    setupFresh(M.mieter.find((m) => m.id === id), { useUrlSelection: true });
+  };
 
   // Gebuchte Mahnung in der großen Seite öffnen → gesperrte Ansicht
   const openInEditor = (entry) => {
@@ -401,7 +406,8 @@ function MahnApp() {
   const letterData = {
     mieter, vorlageLabel: vorlage.label,
     dunningType: vorlage.dunning_type,
-    serienbriefVorlage: letterName === null ? null : vorlage.serienbrief_vorlage,
+    letterChosen,
+    serienbriefVorlage: letterChosen ? vorlage.serienbrief_vorlage : null,
     letterOverride,
     dunning: locked ? viewEntry.beleg : null,
     mahndatum, frist, kanal, anrede, betreff, einleitung, schluss,
@@ -417,7 +423,7 @@ function MahnApp() {
   // ── Dunning-Draft anlegen ──
   const doSend = (options = {}) => submitOnce.current(async () => {
     if (posten.length === 0) { setToast("Bitte mindestens einen Posten auswählen."); return; }
-    if (letterName === null) { setToast("Bitte eine Briefvorlage auswählen."); return; }
+    if (!letterChosen) { setToast("Bitte eine Briefvorlage auswählen."); return; }
     const finalize = options.finalize !== false;
     if (finalize && missingRecipients) return;
 
@@ -521,7 +527,7 @@ function MahnApp() {
   const layoutClass =
     t.layout === "Brief links" ? "is-letter-left" :
     t.layout === "Gestapelt" ? "is-stacked" : "is-letter-right";
-  const canCreate = !locked && !sending && letterName !== null && posten.length > 0;
+  const canCreate = !locked && !sending && letterChosen && posten.length > 0;
   const canFinalize = canCreate && !!vorlage.serienbrief_vorlage && !missingRecipients;
 
   return (
@@ -553,11 +559,7 @@ function MahnApp() {
           <div className="mh-tenant-main">
             <div className="mh-tenant-kicker">Mahnempfänger</div>
             <div className="mh-tenant-row">
-              <select className="mh-tenant-select" value={mieterId} disabled={locked || sending} onChange={(e) => {
-                historyRequest.current += 1;
-                setPastDetail(null);
-                setMieterId(e.target.value);
-              }}>
+              <select className="mh-tenant-select" value={mieterId} disabled={locked || sending} onChange={(e) => selectMieter(e.target.value)}>
                 {M.mieter.map((m) => (
                   <option key={m.id} value={m.id}>{m.name} · {m.einheit || m.id}</option>
                 ))}
