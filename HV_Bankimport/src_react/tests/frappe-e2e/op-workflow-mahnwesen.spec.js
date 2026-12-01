@@ -1228,6 +1228,7 @@ finally:
     writer.close()
 retry_sending([queue.name])
 assert queue.reload().status == "Not Sent"
+frappe.db.commit()
 print(json.dumps({"queueStatus": queue_status, "smtpCalls": smtp.sendmail.call_count,
                   "snapshotConflict": snapshot_conflict}))`);
 }
