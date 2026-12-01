@@ -106,10 +106,10 @@ class TestDunningCreation(unittest.TestCase):
 
 class TestEarlyDunningLifecycle(unittest.TestCase):
 	def test_submit_runs_early_guard_on_erpnext_without_a_type_fee_setter(self):
-		doc = frappe._dict(docstatus=1, _action="submit", validate_currency=MagicMock(), dunning_fee=5)
+		doc = frappe._dict(docstatus=1, _action="submit", validate_same_currency=MagicMock(), dunning_fee=5)
 		with patch.object(guard, "validate_dunning_before_submit") as early_guard:
 			guard.resolve_legacy_dunning_before_validate(doc)
-		doc.validate_currency.assert_called_once_with()
+		doc.validate_same_currency.assert_called_once_with()
 		early_guard.assert_called_once_with(doc)
 		self.assertEqual(doc.dunning_fee, 5)
 

@@ -536,11 +536,11 @@ async function installOpWorkflowMocks(page, state) {
 					objekt: row.wohnung || "",
 					einheit: "",
 					kostenstelle: row.kostenstelle || "",
-					email: "",
+					email_recipients: state.emailRecipients || [],
 					verbrauchertyp: "privat",
 					mahnstufe: row.mahnstufe || 0,
 					empf_vorlage: "zahlungserinnerung_hp",
-					historie: [],
+					historie: state.initialHistory || [],
 					posten: (row.invoices || []).map((invoice) => ({
 						beleg: invoice.sales_invoice,
 						art: "Sales Invoice",
@@ -552,7 +552,7 @@ async function installOpWorkflowMocks(page, state) {
 						offen: invoice.outstanding_amount,
 						overdue_days: invoice.age_days || 1,
 					})),
-				}],
+				}, ...(state.otherTenant ? [state.otherTenant] : [])],
 				vorlagen: [{
 					key: "zahlungserinnerung_hp",
 					tpl_id: TEMPLATE,
@@ -582,9 +582,25 @@ async function installOpWorkflowMocks(page, state) {
 			await fulfillJson(route, {
 				dunning: `DUN-UI-CREATED-${state.createdDunnings.length}`,
 				summe: 286.11,
-				draft: true,
-				docstatus: 0,
+				draft: !state.emailRecipients,
+				docstatus: state.emailRecipients ? 1 : 0,
+				...(state.emailRecipients && {
+					status: "E-Mail eingereiht",
+					email_recipients: JSON.parse(args.email_recipients),
+				}),
 				docs: [{ id: `DUN-UI-CREATED-${state.createdDunnings.length}`, desc: "Dunning-Draft · Zahlungserinnerung - HP", amount: 286.11 }],
+			});
+			return;
+		}
+
+
+		if (method.endsWith("mahnung_workflow.get_dunning_detail") && state.emailRecipients) {
+			const recipients = JSON.parse(state.createdDunnings[0]?.email_recipients || "[]");
+			await fulfillJson(route, {
+				beleg: args.dunning, stufe: "Zahlungserinnerung - HP", datum: TODAY, frist: "2026-06-18",
+				kanal: "E-Mail", status: "E-Mail versendet",
+				email_recipients: recipients, email_sent_to: recipients,
+				belege: [], docs: [], summe: 286.11, hauptforderung: 286.11,
 			});
 			return;
 		}
@@ -789,6 +805,66 @@ test("OP-Workflow deckt komplexe Mahnwesen- und Offene-Posten-UI-Kanten ab", asy
 	expect(consoleErrors, "keine unerwarteten Console-Errors").toEqual([]);
 	expect(state.openItemsCalls.length).toBeGreaterThanOrEqual(3);
 	expect(state.mahnCalls.length).toBeGreaterThanOrEqual(3);
+});
+
+test("Mahneditor reiht ausschließlich bestätigte Adressen ein und aktualisiert den Versandstatus", async ({ page }) => {
+	const state = {
+		createdDunnings: [],
+		emailRecipients: ["confirmed@example.invalid", "unchecked@example.invalid"],
+	};
+	await login(page);
+	await installOpWorkflowMocks(page, state);
+	await page.goto("/app/mahnung-workflow?party=CUST-UI-MAHN");
+	await page.getByRole("button", { name: "E-Mail", exact: true }).click();
+	const submit = page.getByRole("button", { name: "Erstellen & E-Mail einreihen", exact: true });
+	await expect(submit).toBeDisabled();
+	await expect(page.getByRole("checkbox", { name: "unchecked@example.invalid" })).not.toBeChecked();
+	await page.getByRole("checkbox", { name: "confirmed@example.invalid" }).check();
+	await expect(submit).toBeDisabled();
+	await page.getByLabel("Briefvorlage für diesen Fall").selectOption("");
+	await expect(submit).toBeEnabled();
+	await submit.click();
+	await expect(page.getByRole("heading", { name: "E-Mail eingereiht" })).toBeVisible();
+	expect(state.createdDunnings).toHaveLength(1);
+	expect(JSON.parse(state.createdDunnings[0].email_recipients)).toEqual(["confirmed@example.invalid"]);
+	await page.locator(".mh-sent-card").getByRole("button", { name: "Schließen" }).click();
+	await page.getByRole("button", { name: /DUN-UI-CREATED-1/ }).click();
+	await expect(page.locator(".mh-past-status")).toContainText("E-Mail versendet");
+	await expect(page.locator(".mh-past-body")).toContainText("Der Empfang ist unbestätigt.");
+});
+
+test("Mahneditor verwirft die Historienantwort des vorherigen Mieters", async ({ page }) => {
+	const state = {
+		createdDunnings: [],
+		emailRecipients: [],
+		initialHistory: [{ beleg: "DUN-OTHER-TENANT", datum: TODAY, stufe: "Zahlungserinnerung", kanal: "E-Mail" }],
+		otherTenant: {
+			id: "CUST-UI-SECOND", name: "Zweiter Testmieter", adresse: ["Zweiter Testmieter"],
+			verbrauchertyp: "privat", mahnstufe: 0, empf_vorlage: "zahlungserinnerung_hp", posten: [], historie: [],
+		},
+	};
+	await login(page);
+	await installOpWorkflowMocks(page, state);
+	let requestStarted;
+	const requested = new Promise((resolve) => { requestStarted = resolve; });
+	let completeRequest;
+	const release = new Promise((resolve) => { completeRequest = resolve; });
+	const detailUrl = "**/api/method/**.get_dunning_detail";
+	await page.route(detailUrl, async (route) => {
+		requestStarted();
+		await release;
+		await route.fallback();
+	});
+	await page.goto("/app/mahnung-workflow?party=CUST-UI-MAHN");
+	await page.getByRole("button", { name: /DUN-OTHER-TENANT/ }).click();
+	await requested;
+	await page.locator(".mh-tenant-select").selectOption("CUST-UI-SECOND");
+	await expect(page.locator(".mh-tenant-select")).toHaveValue("CUST-UI-SECOND");
+	const response = page.waitForResponse((response) => response.url().endsWith(".get_dunning_detail"));
+	completeRequest();
+	await response;
+	await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+	await expect(page.locator(".mh-past-card")).toHaveCount(0);
 });
 
 test("OP-Skonto-Vorschau erhält die Rechnungs-Cents bei halben Centbeträgen", async ({ page }, testInfo) => {
@@ -1134,6 +1210,8 @@ frappe.db.commit()`);
 		expect(draft).toMatchObject({ customer: partial.customer, docstatus: 0, hv_serienbrief_vorlage: standard.serienbrief_vorlage });
 		const draftVariables = benchPython(`import frappe, json
 doc = frappe.get_doc("Dunning", ${JSON.stringify(draft.name)})
+assert not frappe.db.exists("Email Queue", {"reference_doctype": "Dunning", "reference_name": doc.name})
+assert not doc.get("hv_dunning_fee_sales_invoice")
 print(json.dumps({row.variable: row.wert for row in doc.hv_serienbrief_werte}))
 # Exercise the separate create-and-finalize path with the same editor selection.
 assert frappe.conf.hv_disposable_test_site and doc.docstatus == 0

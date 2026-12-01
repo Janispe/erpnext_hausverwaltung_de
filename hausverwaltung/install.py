@@ -2224,6 +2224,7 @@ _POST_INSTALL_PATCHES: tuple[str, ...] = (
     "hausverwaltung.hausverwaltung.patches.post_model_sync.migrate_immobilie_accounts_to_child_tables",
     # Seed sentence-friendly tenant name block for Serienbrief templates.
     "hausverwaltung.hausverwaltung.patches.post_model_sync.create_mieter_anrede_vorname_nachname_baustein",
+    "hausverwaltung.hausverwaltung.patches.post_model_sync.add_dunning_dispatch_field",
 )
 
 
