@@ -167,7 +167,7 @@ function ToastMH({ message, onClose }) {
 }
 
 // ───────── Bestätigungs-Overlay nach „Versenden" ─────────
-function SentOverlayMH({ data, onClose }) {
+function SentOverlayMH({ data, onClose, onNext, nextLabel }) {
   return (
     <div className="mh-sent-backdrop" onClick={onClose}>
       <div className="mh-sent-card" onClick={(e) => e.stopPropagation()}>
@@ -192,8 +192,7 @@ function SentOverlayMH({ data, onClose }) {
         </div>
         <div className="mh-sent-actions">
           <button className="mk-btn" onClick={onClose}>Schließen</button>
-          <a className="mk-btn mk-btn-ghost" href="/app/op-workflow?view=mahnwesen">Zum Mahnwesen</a>
-          <button className="mk-btn mk-btn-primary" onClick={onClose}>Nächste Mahnung</button>
+          <button className="mk-btn mk-btn-primary" onClick={onNext}>{nextLabel}</button>
         </div>
       </div>
     </div>

@@ -1,3 +1,4 @@
+import { startDunningSelection } from "../js/dunning_selection.mjs";
 // op-app.jsx — Hauptseite "Noch offene Rechnungen und Forderungen".
 
 const { useState: useStateA0, useMemo: useMemoA0, useEffect: useEffectA0 } = React;
@@ -447,13 +448,21 @@ function OpApp() {
       setToast("Keine mahnfähigen Forderungen in der Auswahl.");
       return;
     }
-    const parties = new Set(candidates.map((r) => r.party).filter(Boolean));
-    if (parties.size > 1) {
-      setToast("Bitte Mahnungen pro Mieter erstellen. Die neue Mahnung-Seite verarbeitet jeweils einen Mieter.");
+    setSelected(new Set(candidates.map((r) => r.belegnummer)));
+    openDunningCases(candidates);
+  };
+
+  const openDunningCases = (rows) => {
+    if (new Set(rows.map((row) => row.party)).size === 1) {
+      openMahnungWorkflow(rows[0], rows.map((row) => row.belegnummer));
       return;
     }
-    setSelected(new Set(candidates.map((r) => r.belegnummer)));
-    openMahnungWorkflow(candidates[0], candidates.map((r) => r.belegnummer));
+    try {
+      const id = Array.from(crypto.getRandomValues(new Uint32Array(2))).join("-");
+      window.location.href = startDunningSelection(rows, sessionStorage, id);
+    } catch {
+      setToast("Die Fallauswahl konnte in diesem Browser nicht gespeichert werden. Bitte öffne die Mietverträge einzeln.");
+    }
   };
 
   const openCandidateDunning = (candidate, selectedInvoiceNames = null) => {
@@ -487,7 +496,11 @@ function OpApp() {
     const initialRows = selectedNames
       ? rows.filter((item) => selectedNames.has(item.belegnummer))
       : [rows[0]];
-    openMahnungWorkflow(initialRows[0] || rows[0], initialRows.map((item) => item.belegnummer));
+    if (!initialRows.length) {
+      setToast("Keine der ausgewählten Rechnungen ist noch offen.");
+      return;
+    }
+    openMahnungWorkflow(initialRows[0], initialRows.map((item) => item.belegnummer));
   };
 
   const openCandidatesBulkDunning = (candidates, selectedInvoicesByCandidate = null) => {
@@ -523,12 +536,7 @@ function OpApp() {
       setToast("Keine ausgewählten Rechnungen für eine Sammelmahnung.");
       return;
     }
-    const parties = new Set(rows.map((row) => row.party).filter(Boolean));
-    if (parties.size > 1) {
-      setToast("Bitte Mahnungen pro Mieter erstellen. Die neue Mahnung-Seite verarbeitet jeweils einen Mieter.");
-      return;
-    }
-    openMahnungWorkflow(rows[0], rows.map((row) => row.belegnummer));
+    openDunningCases(rows);
   };
 
   const writeOffSelected = async () => {

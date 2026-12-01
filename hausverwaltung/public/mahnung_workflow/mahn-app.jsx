@@ -1,3 +1,4 @@
+import { currentDunningSelection, nextDunningCase, dunningOverview } from "../js/dunning_selection.mjs";
 // mahn-app.jsx — Editor für das Mahnung-(Dunning-)Objekt.
 // Links: Felder · Rechts: Live-A4-Brief. Layout über Tweaks umschaltbar.
 
@@ -53,6 +54,15 @@ function EditableBlockMH({ label, value, onChange, hint, locked }) {
 function MahnApp() {
   const [t, setTweak] = useMHTweaks(MH_TWEAK_DEFAULTS);
   const M = window.MAHNUNG;
+  const query = new URLSearchParams(location.search);
+  const run = query.has("run") ? currentDunningSelection(query, sessionStorage) : null;
+  const advanceCase = () => { window.location.href = run ? nextDunningCase(query, sessionStorage) : dunningOverview; };
+  const lastCase = run && run.index + 1 === run.cases.length;
+  const caseNavigation = run && (
+    <button className="mk-btn mk-btn-ghost" onClick={advanceCase}>
+      Fall {run.index + 1} von {run.cases.length} überspringen
+    </button>
+  );
 
   if (!M?.mieter?.length) {
     return (
@@ -67,6 +77,7 @@ function MahnApp() {
           <div className="mh-card">
             <strong>Keine mahnfähigen Mieter gefunden.</strong>
             <p className="mh-empty-hint">Für die aktuelle Auswahl wurden keine offenen Forderungen gefunden.</p>
+            {caseNavigation}
           </div>
         </main>
       </div>
@@ -467,6 +478,7 @@ function MahnApp() {
           <span className="mk-crumb">Hausverwaltung · Forderungsmanagement</span>
         </div>
         <div className="mk-topbar-actions">
+          {sending ? null : caseNavigation}
           <a className="mk-btn mk-btn-ghost" href="/app/op-workflow?view=mahnwesen">← Mahnwesen</a>
           <a className="mk-btn mk-btn-ghost" href={`/app/mieterkonto-workflow?customer=${encodeURIComponent(mieter.id)}`}>Mieterkonto</a>
           <button
@@ -808,7 +820,7 @@ function MahnApp() {
       </MHTweaksPanel>
 
       {toast && <ToastMH message={toast} onClose={() => setToast(null)} />}
-      {sent && <SentOverlayMH data={sent} onClose={() => setSent(null)} />}
+      {sent && <SentOverlayMH data={sent} onClose={() => setSent(null)} onNext={advanceCase} nextLabel={run && !lastCase ? "Nächster Vertrag" : "Zum Mahnwesen"} />}
       {pastDetail && (
         <PastDunningOverlayMH
           entry={pastDetail}
