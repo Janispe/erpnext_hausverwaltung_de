@@ -17,7 +17,7 @@ from frappe import _
 from frappe.utils import flt
 
 from hausverwaltung.hausverwaltung.utils.dunning_creation import (
-	lock_dunning_invoices, reject_duplicate_dunning,
+	lock_dunning_invoices, prepare_dunning_validation, reject_duplicate_dunning,
 )
 from hausverwaltung.hausverwaltung.utils.dunning_payment_schedule import match_dunning_rows
 from hausverwaltung.hausverwaltung.utils.legacy_dunning_origin import require_legacy_origin
@@ -106,8 +106,7 @@ def _locked_context(name):
 		frappe.throw(_("Die Mahnung enthält keine eindeutige Rechnung."))
 	invoices = lock_dunning_invoices(names, doc.posting_date)
 	# Use the same effective Core setters as submission, only in memory.
-	doc.validate_currency()
-	doc.set_dunning_fee()
+	prepare_dunning_validation(doc)
 	return doc, invoices
 
 
