@@ -135,7 +135,7 @@ function MahnApp() {
   const alleVorlagen = useMemoApp(() => [...M.vorlagen, ...customVorlagen], [customVorlagen]);
   const vorlageMap = useMemoApp(() => Object.fromEntries(alleVorlagen.map((v) => [v.key, v])), [alleVorlagen]);
   const stage = vorlageMap[vorlageKey] || M.vorlagen[0];
-  const [letterName, setLetterName] = useStateApp("");
+  const [letterName, setLetterName] = useStateApp(null);
   const letters = M.briefvorlagen || [];
   const withLetter = (v, name) => window.MAHN_ADAPTER.stageWithLetter(v, letters.find((letter) => letter.name === name));
   const vorlage = withLetter(stage, letterName);
@@ -144,6 +144,7 @@ function MahnApp() {
   const [kanal, setKanal] = useStateApp("Brief");
   const [selected, setSelected] = useStateApp(() => selectedPostenFor(mieter, true));
   const recommendation = useMemoApp(() => recommendationFor(mieter, selected), [mieter, selected]);
+  const letterRecommendation = window.MAHN_ADAPTER.letterRecommendationFor(mieter, selected, M.briefregeln || {});
   const [invoiceRemarks, setInvoiceRemarks] = useStateApp(() => invoiceRemarksFor(mieter));
   const [gebuehr, setGebuehr] = useStateApp(vorlage.gebuehr);
   const [zinsenAktiv, setZinsenAktiv] = useStateApp(vorlage.zinsen);
@@ -229,7 +230,7 @@ function MahnApp() {
     const selection = selectedPostenFor(m, !!options.useUrlSelection);
     const empf = recommendationFor(m, selection).vorlageKey;
     setAutomaticVorlage(true);
-    setLetterName("");
+    setLetterName(null);
     setVorlageKey(empf);
     setSelected(selection);
     setInvoiceRemarks(invoiceRemarksFor(m));
@@ -391,7 +392,7 @@ function MahnApp() {
   const letterData = {
     mieter, vorlageLabel: vorlage.label,
     dunningType: vorlage.dunning_type,
-    serienbriefVorlage: locked ? viewEntry.serienbrief_vorlage || vorlage.serienbrief_vorlage : vorlage.serienbrief_vorlage,
+    serienbriefVorlage: letterName === null ? null : vorlage.serienbrief_vorlage,
     dunning: locked ? viewEntry.beleg : null,
     mahndatum, frist, kanal, anrede, betreff, einleitung, schluss,
     fristTage,
@@ -406,6 +407,7 @@ function MahnApp() {
   // ── Dunning-Draft anlegen ──
   const doSend = (options = {}) => submitOnce.current(async () => {
     if (posten.length === 0) { setToast("Bitte mindestens einen Posten auswählen."); return; }
+    if (letterName === null) { setToast("Bitte eine Briefvorlage auswählen."); return; }
     const finalize = options.finalize !== false;
 
     // Produktions-Bridge: existiert window.MAHN_ACTIONS (Frappe-Page), echte
@@ -478,6 +480,8 @@ function MahnApp() {
   const layoutClass =
     t.layout === "Brief links" ? "is-letter-left" :
     t.layout === "Gestapelt" ? "is-stacked" : "is-letter-right";
+  const canCreate = !locked && !sending && letterName !== null && posten.length > 0;
+  const canFinalize = canCreate && !!vorlage.serienbrief_vorlage;
 
   return (
     <div className={`mk-app mh-app ${t.papier ? "is-papier" : ""} is-${t.density}`}>
@@ -495,8 +499,8 @@ function MahnApp() {
             className="mk-btn mk-btn-ghost"
             onClick={() => window.MAHN_PREVIEW_PRINT ? window.MAHN_PREVIEW_PRINT() : window.print()}
           >Drucken</button>
-          <button className="mk-btn" onClick={() => doSend({ finalize: false })} disabled={locked || sending}>Als Draft speichern</button>
-          <button className="mk-btn mk-btn-primary" onClick={() => doSend()} disabled={locked || sending}>
+          <button className="mk-btn" onClick={() => doSend({ finalize: false })} disabled={!canCreate}>Als Draft speichern</button>
+          <button className="mk-btn mk-btn-primary" onClick={() => doSend()} disabled={!canFinalize}>
             {sending ? "Wird erstellt …" : kanal.includes("E-Mail") ? "Erstellen & E-Mail einreihen" : "Erstellen & PDF erzeugen"}
           </button>
         </div>
@@ -603,15 +607,24 @@ function MahnApp() {
                   {vorlage.custom && <span className="is-custom">eigene Vorlage</span>}
                 </div>
               </FieldMH>
-              <FieldMH label="Briefvorlage für diesen Fall" full>
+              <FieldMH label="Briefvorlage für diesen Fall" full hint={!locked && letterRecommendation.hint}>
                 {locked ? (
                   <div className="mh-locked-val">{letterData.serienbriefVorlage || "Standard der Mahnstufe"}</div>
                 ) : (
-                  <select className="mh-input" aria-label="Briefvorlage für diesen Fall" value={letterName}
-                    onChange={(e) => chooseLetter(e.target.value)}>
-                    <option value="">{stage.serienbrief_vorlage ? `Standard der Mahnstufe · ${stage.serienbrief_vorlage}` : "Standard der Mahnstufe"}</option>
-                    {letters.map((letter) => <option key={letter.name} value={letter.name}>{letter.name}</option>)}
-                  </select>
+                  <>
+                    <select className="mh-input" aria-label="Briefvorlage für diesen Fall" value={letterName ?? "__choose__"}
+                      onChange={(e) => chooseLetter(e.target.value)}>
+                      <option value="__choose__" disabled>Briefvorlage wählen</option>
+                      <option value="">{stage.serienbrief_vorlage ? `Standard der Mahnstufe · ${stage.serienbrief_vorlage}` : "Ohne Briefvorlage (nur Entwurf)"}</option>
+                      {letters.map((letter) => <option key={letter.name} value={letter.name}>{letter.name}</option>)}
+                    </select>
+                    {letterRecommendation.name && (
+                      <button type="button" className="mh-mini-btn" disabled={vorlage.serienbrief_vorlage === letterRecommendation.name && letterName !== null}
+                        onClick={() => chooseLetter(letterRecommendation.name)}>
+                        Vorschlag übernehmen · {letterRecommendation.name}
+                      </button>
+                    )}
+                  </>
                 )}
               </FieldMH>
               <div className="mh-field-row">
@@ -820,7 +833,7 @@ function MahnApp() {
               Ansicht schließen
             </button>
           ) : (
-            <button className="mk-btn mk-btn-primary mh-actionbar-cta" onClick={() => doSend()} disabled={sending}>
+            <button className="mk-btn mk-btn-primary mh-actionbar-cta" onClick={() => doSend()} disabled={!canFinalize}>
               {sending ? "Wird erstellt …" : kanal.includes("E-Mail") ? `${vorlage.label} erstellen & E-Mail einreihen →` : `${vorlage.label} erstellen & PDF erzeugen →`}
             </button>
           )}

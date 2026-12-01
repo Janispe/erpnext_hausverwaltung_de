@@ -79,10 +79,12 @@ def resolve_legacy_dunning_before_validate(doc, method=None) -> None:
 	"""
 	if doc.get("docstatus") != 1 or getattr(doc, "_action", None) != "submit":
 		return
-	# These Core setters normally precede reference validation. Run them here
-	# too so current currency/type fees cannot enter the fee-free fallback.
+	# Some ERPNext versions apply the type fee before validating references.
+	# Others keep the explicit fee already stored on the draft.
 	doc.validate_currency()
-	doc.set_dunning_fee()
+	set_type_fee = getattr(doc, "set_dunning_fee", None)
+	if callable(set_type_fee):
+		set_type_fee()
 	validate_dunning_before_submit(doc)
 
 

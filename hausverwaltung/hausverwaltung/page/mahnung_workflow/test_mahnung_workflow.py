@@ -61,6 +61,56 @@ class TestDunningRecommendations(unittest.TestCase):
 		resolve.assert_called_once_with(4)
 
 
+class TestDunningLetterEvidence(unittest.TestCase):
+	def test_only_configured_and_accessible_dunning_letters_can_be_suggested(self):
+		settings = {
+			"mahnung_brief_standard": "Public",
+			"mahnung_brief_teilzahlung": "Unavailable",
+		}
+		with patch.object(frappe, "get_cached_doc", return_value=settings):
+			self.assertEqual(mahnung_workflow._load_briefregeln([{"name": "Public"}]), {"standard": "Public"})
+
+	def test_contract_schedule_requires_current_rent_and_real_future_increase(self):
+		current = frappe._dict(art="Monatlich", von="2026-01-01", miete=800)
+		future = frappe._dict(art="Monatlich", von="2027-01-01", miete=830)
+		fixed = frappe._dict(art="Festbetrag", von="2026-01-01", miete=20)
+		for rows, expected in (
+			([current, fixed], "standard"),
+			([future, current, fixed], "staffelmiete"),
+			([future], None),
+			([current, current, future], None),
+			([], None),
+		):
+			with self.subTest(rows=rows):
+				self.assertEqual(
+					mahnung_workflow._contract_rent_type(frappe._dict(miete=rows), "2026-12-01"),
+					expected,
+				)
+
+	def test_reduced_balance_requires_an_active_matching_payment_allocation(self):
+		invoices = [
+			frappe._dict(name=name, company="Synthetic", debit_to="Receivables", currency="EUR",
+				grand_total=100, rounded_total=0, outstanding_amount=outstanding)
+			for name, outstanding in (("open", 100), ("part", 80), ("other", 80), ("paid", 0), ("mixed", 75))
+		]
+		ledger = [
+			frappe._dict(against_voucher_no=name, account=account, company="Synthetic",
+				account_currency="EUR", amount_in_account_currency=amount)
+			for name, account, amount in (
+				("part", "Receivables", -20), ("other", "Other account", -20),
+				("paid", "Receivables", -100), ("mixed", "Receivables", -20),
+			)
+		]
+		with patch.object(frappe, "get_all", return_value=ledger) as query:
+			self.assertEqual(
+				mahnung_workflow._payment_evidence("CUST-1", invoices, "2026-12-01"),
+				{"open": "offen", "part": "teilzahlung"},
+			)
+		self.assertEqual(query.call_args.kwargs["filters"]["delinked"], 0)
+		self.assertEqual(query.call_args.kwargs["filters"]["party"], "CUST-1")
+		self.assertEqual(query.call_args.kwargs["filters"]["voucher_type"], "Payment Entry")
+
+
 class TestDunningAccessAndTenancyIdentity(unittest.TestCase):
 	def test_tenant_detail_queries_only_invoices_overdue_today(self):
 		with patch.object(mahnung_workflow.frappe, "get_doc", return_value=MagicMock()), \

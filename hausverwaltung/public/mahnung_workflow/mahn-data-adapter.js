@@ -29,6 +29,36 @@
 
   const templateAfterSelection = (currentKey, recommendedKey, manual) => manual ? currentKey : recommendedKey;
 
+  function letterRecommendationFor(mieter, selected, rules) {
+    const invoices = (mieter?.posten || []).filter((row) => selected.has(row.beleg));
+    if (!invoices.length) return { hint: "Wählen Sie mindestens einen offenen Posten aus." };
+    if (!Object.keys(rules).length) return { hint: "Keine Briefregeln eingerichtet. Bitte wählen Sie eine Vorlage." };
+
+    const payments = new Set(invoices.map((row) => row.brief_anlass_zahlung));
+    if (payments.size !== 1 || payments.has(null) || payments.has(undefined) || !mieter.brief_anlass_miete) {
+      return { hint: "Die ausgewählten Posten oder Vertragsdaten sind gemischt oder nicht eindeutig. Bitte wählen Sie eine Vorlage." };
+    }
+
+    const partial = payments.has("teilzahlung");
+    const stepped = mieter.brief_anlass_miete === "staffelmiete";
+    const matches = [];
+    if (partial && rules.teilzahlung) {
+      matches.push({ name: rules.teilzahlung, reason: "Für alle ausgewählten Rechnungen sind Teilzahlungen gebucht." });
+    }
+    if (stepped && rules.staffelmiete) {
+      matches.push({ name: rules.staffelmiete, reason: "Im Mietvertrag sind künftige Mietstaffeln erfasst." });
+    }
+    if (!partial && !stepped && rules.standard) {
+      matches.push({ name: rules.standard, reason: "Alle ausgewählten Rechnungen sind vollständig offen und die Monatsmiete ist gleichbleibend." });
+    }
+    if (matches.length > 1) {
+      return { hint: "Mehrere Briefregeln treffen zu: Teilzahlung und Staffelmiete. Bitte wählen Sie eine Vorlage." };
+    }
+    if (!matches.length) return { hint: "Für diesen Anlass ist keine Briefregel eingerichtet. Bitte wählen Sie eine Vorlage." };
+    const [{ name, reason }] = matches;
+    return { name, hint: reason };
+  }
+
   function invoiceSelectionFromUrl(query) {
     const params = new URLSearchParams(query);
     const repeated = params.getAll("invoice");
@@ -117,6 +147,7 @@
       vorlagen,
       vorlageByKey,
       briefvorlagen: ctx.briefvorlagen || [],
+      briefregeln: ctx.briefregeln || {},
       naechsteVorlageKey: (stufe) => {
         const nextStage = Math.min(3, Math.max(0, Number(stufe || 0)));
         return byStage.get(nextStage) || byStage.get(Math.min(3, nextStage + 1)) || fallbackKey;
@@ -136,6 +167,7 @@
     selectedOpenInvoices,
     stageWithLetter,
     recommendationFor,
+    letterRecommendationFor,
     templateAfterSelection,
     createSubmissionGate,
     async loadInitial() {

@@ -50,7 +50,7 @@ function LetterPreviewMH({ d }) {
         loading: false,
         error: payload.belege.length === 0
           ? "Bitte mindestens einen Posten auswählen."
-          : "Für diesen Mahnungstyp ist keine Serienbrief-Vorlage hinterlegt.",
+          : "Bitte eine Serienbriefvorlage für die Vorschau auswählen.",
       });
       return undefined;
     }

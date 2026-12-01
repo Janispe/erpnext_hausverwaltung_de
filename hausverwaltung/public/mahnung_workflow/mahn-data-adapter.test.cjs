@@ -88,6 +88,31 @@ test("links keep only explicitly selected unpaid invoices, including names with 
   assert.deepEqual(select(""), ["SI,1%", "SI-2"]);
 });
 
+test("letter rules use only the selected evidence and never break ties", () => {
+  const { letterRecommendationFor, selectedOpenInvoices } = sandbox.window.MAHN_ADAPTER;
+  const regular = { brief_anlass_miete: "standard", posten: [
+    { beleg: "OPEN", brief_anlass_zahlung: "offen" },
+    { beleg: "PART", brief_anlass_zahlung: "teilzahlung" },
+    { beleg: "UNKNOWN", brief_anlass_zahlung: null },
+  ] };
+  const stepped = { ...regular, brief_anlass_miete: "staffelmiete" };
+  const rules = { standard: "Standard", teilzahlung: "Partial", staffelmiete: "Stepped" };
+  const choose = (tenant, ids, config = rules) => letterRecommendationFor(tenant, new Set(ids), config);
+
+  assert.equal(choose(regular, ["OPEN"]).name, "Standard");
+  assert.equal(choose(regular, ["PART"]).name, "Partial");
+  assert.equal(choose(stepped, ["OPEN"]).name, "Stepped");
+  assert.equal(choose(stepped, ["PART"]).name, undefined);
+  assert.match(choose(stepped, ["PART"]).hint, /Teilzahlung und Staffelmiete/);
+  assert.equal(choose(regular, ["PART", "OPEN"]).name, undefined);
+  assert.equal(choose(regular, ["UNKNOWN"]).name, undefined);
+  assert.equal(choose(regular, ["OPEN"], {}).name, undefined);
+  assert.equal(choose(regular, ["PART"], { standard: "Standard" }).name, undefined);
+  assert.equal(choose({ ...regular, brief_anlass_miete: null }, ["OPEN"]).name, undefined);
+  const settled = selectedOpenInvoices(regular.posten, new Set(["SETTLED"]));
+  assert.equal(letterRecommendationFor(regular, settled, rules).name, undefined);
+});
+
 test("a case-specific letter keeps the dunning stage and uses its own text variables", () => {
   const stage = { dunning_type: "M2", gebuehr: 10, serienbrief_vorlage: "Standard", variablen: [
     { name: "mahngebuehr", default: "10" }, { name: "aus_standard", default: "A" },
