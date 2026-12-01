@@ -63,9 +63,27 @@ def run(site, auth_file, fixture_file):
 	def request(index, **values):
 		return {"import_name": import_name, "row": lanes[index]["row"], **values}
 
-	assert "ki" not in overview()["import"]
-	agent(BANK + "publish", {"import_name": import_name, "package": package, "lanes": lanes})
-	assert overview()["import"]["ki"]["package"] == package
+	original_site_config = frappe.get_site_config
+	def bank_site_config(enabled):
+		def get_config(*args, **kwargs):
+			config = original_site_config(*args, **kwargs).copy()
+			config.update(hv_proposals_enabled=True, hv_proposals_synthetic_enabled=False,
+				hv_bank_proposals_enabled=enabled)
+			return frappe._dict(config)
+		return patch.object(frappe, "get_site_config", side_effect=get_config)
+
+	payload = {"import_name": import_name, "package": package, "lanes": lanes}
+	with bank_site_config(False):
+		assert "ki" not in overview()["import"]
+		agent(BANK + "publish", payload, status=403)
+	with bank_site_config(True):
+		assert "ki" not in overview()["import"]
+		agent(BANK + "publish", payload)
+		assert overview()["import"]["ki"]["package"] == package
+	with bank_site_config(False):
+		assert "ki" not in overview()["import"]
+		agent(BANK + "open_requests", {"import_name": import_name}, status=403)
+		reviewer(PAGE + "ki_request_revision", request(8), status=403)
 	assert not overview(agent)["import"]["ki"]["canAccept"]
 
 	observed = []

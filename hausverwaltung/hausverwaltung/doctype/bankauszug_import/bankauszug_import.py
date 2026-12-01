@@ -9,6 +9,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import add_days, cint, flt, getdate
 
+from hausverwaltung.proposals.registry import bank_proposals_enabled
 from hausverwaltung.hausverwaltung.utils.document_naming import make_document_name
 from hausverwaltung.hausverwaltung.utils.booking_locks import lock_accounting_scope
 from hausverwaltung.hausverwaltung.utils.bankimport_rules import (
@@ -815,7 +816,7 @@ def _get_row_bank_transaction_name(row: Document) -> Optional[str]:
 def _set_row_payment_document(row: Document, payment_document_type: str, payment_document: str) -> None:
     row.db_set("payment_document_type", payment_document_type)
     row.db_set("payment_document", payment_document)
-    if frappe.conf.get("hv_proposals_synthetic_enabled") is True:
+    if bank_proposals_enabled(frappe.conf):
         from hausverwaltung.proposals.bank_packages import linked_voucher
 
         source = "rule" if booking_rule_active.get() else "manual"

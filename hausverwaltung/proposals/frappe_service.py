@@ -1,7 +1,6 @@
 """Frappe request-owned transaction path. No SQLite, PE or client identities.
 
-Disabled by default; only a new isolated synthetic site may explicitly enable
-hv_proposals_synthetic_enabled. The request commits core+business+audit together.
+Proposal surfaces are opt-in per site. The request commits core+business+audit together.
 No method here commits, changes users or bypasses normal document permissions.
 """
 from functools import partial, wraps
@@ -40,6 +39,8 @@ def _is_action_enabled(action):
 		return False
 	if spec.surface == "doc":
 		return frappe.conf.get("hv_proposals_enabled") in (True, 1)
+	if spec.surface == "bankimport":
+		return registry.bank_proposals_enabled(frappe.conf)
 	return frappe.conf.get("hv_proposals_synthetic_enabled") is True
 
 

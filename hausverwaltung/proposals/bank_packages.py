@@ -49,6 +49,8 @@ def _rows(package, row=None, lock=False):
 
 
 def _agent(package=None):
+	if not registry.bank_proposals_enabled(frappe.conf):
+		core._deny()
 	user = core._actor()
 	roles = core.roles_of(user)
 	if core.AGENT not in roles or core.REVIEWER in roles:
@@ -59,6 +61,8 @@ def _agent(package=None):
 
 
 def _writer(import_name):
+	if not registry.bank_proposals_enabled(frappe.conf):
+		core._deny()
 	core._actor(human=True)
 	actions.import_document(import_name, "write")
 	actions.lock_import(import_name)
@@ -386,7 +390,7 @@ def _bookkeeping_event(doc, kind, detail):
 
 
 def linked_voucher(row, doctype, name, source):
-	if frappe.conf.get("hv_proposals_synthetic_enabled") is not True or actions._executing_row.get() == row.name:
+	if not registry.bank_proposals_enabled(frappe.conf) or actions._executing_row.get() == row.name:
 		return
 	if not name or not row.parent:
 		return
@@ -423,7 +427,7 @@ def _step(doc, body, info):
 
 
 def overview(import_doc, rows):
-	if frappe.conf.get("hv_proposals_synthetic_enabled") is not True:
+	if not registry.bank_proposals_enabled(frappe.conf):
 		return None
 	messages = list(frappe.local.message_log)
 	try:

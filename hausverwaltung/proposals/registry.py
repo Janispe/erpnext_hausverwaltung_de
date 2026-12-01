@@ -38,6 +38,13 @@ ACTIONS = {
 }
 
 
+def bank_proposals_enabled(config):
+	return (
+		config.get("hv_bank_proposals_enabled") is True
+		or config.get("hv_proposals_synthetic_enabled") is True
+	)
+
+
 def public(action):
 	spec = ACTIONS.get(action)
 	return spec is not None and spec.surface in {"synthetic", "doc", "bankimport"}
