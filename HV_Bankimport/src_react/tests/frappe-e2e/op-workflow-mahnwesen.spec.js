@@ -1113,7 +1113,7 @@ pdf = PdfReader(io.BytesIO(base64.b64decode(${JSON.stringify(pdfBase64)})))
 print(json.dumps(" ".join(page.extract_text() for page in pdf.pages)))`);
 }
 
-function prepareDunningMail(fixture, address) {
+function prepareDunningMail(fixture, other, address, otherAddress) {
 	return benchPython(`import frappe, json
 from unittest.mock import patch
 from frappe.email.doctype.email_account.email_account import EmailAccount
@@ -1124,6 +1124,11 @@ frappe.db.set_default("suspend_email_queue", 1)
 contact = frappe.get_doc("Contact", ${JSON.stringify(fixture.contact)})
 contact.append("email_ids", {"email_id": ${JSON.stringify(address)}, "is_primary": 1})
 contact.save()
+other_contact = frappe.get_doc("Contact", ${JSON.stringify(other.contact)})
+other_contact.append("email_ids", {"email_id": ${JSON.stringify(otherAddress)}, "is_primary": 1})
+other_contact.save()
+other_lease = frappe.get_doc("Mietvertrag", ${JSON.stringify(other.mietvertrag)})
+other_lease.append("mieter", {"mieter": contact.name, "rolle": "Hauptmieter"}).db_insert()
 with patch.object(EmailAccount, "validate_smtp_conn"):
     account = frappe.get_doc({
         "doctype": "Email Account", "email_account_name": ${JSON.stringify(fixture.run_id)},
@@ -1155,6 +1160,9 @@ with patch.object(SendMailContext, "notify_failed_email"), patch.object(core, "g
         queue.send(smtp_server_instance=frappe._dict(session=session), force_send=True)
     except SMTPException:
         assert should_fail
+if not should_fail:
+    # Reprocessing a sent queue row must never call SMTP again.
+    queue.reload().send(smtp_server_instance=frappe._dict(session=session), force_send=True)
 session.sendmail.assert_called_once()
 call = session.sendmail.call_args.kwargs
 message = message_from_bytes(call["msg"])
@@ -1167,12 +1175,21 @@ print(json.dumps({
 }))`);
 }
 
-function cleanupDunningMail(mail, dunning) {
+function changeDunningMailAddress(contact, address) {
+	benchPython(`import frappe
+assert frappe.conf.hv_disposable_test_site
+doc = frappe.get_doc("Contact", ${JSON.stringify(contact)})
+doc.email_ids[0].email_id = ${JSON.stringify(address)}
+doc.save()
+frappe.db.commit()`);
+}
+
+function cleanupDunningMail(mail, dunnings) {
 	benchPython(`import frappe
 assert frappe.conf.hv_disposable_test_site
 for doctype in ("Email Queue", "Communication"):
     for name in frappe.get_all(doctype, filters={
-        "reference_doctype": "Dunning", "reference_name": ${JSON.stringify(dunning || "")},
+        "reference_doctype": "Dunning", "reference_name": ["in", ${JSON.stringify(dunnings)}],
     }, pluck="name"):
         frappe.delete_doc(doctype, name, force=True)
 frappe.delete_doc("Email Account", ${JSON.stringify(mail.account)})
@@ -1189,7 +1206,14 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 	let previousLetters;
 	let mail;
 	let final;
-	const confirmedAddress = "hv113-confirmed@example.invalid";
+	let secondFinal;
+	const confirmedAddress = "hv113-shared@example.invalid";
+	const otherAddress = "hv113-other-contract@example.invalid";
+	const emailChannel = page.getByRole("button", { name: "E-Mail", exact: true });
+	const recipient = (address) => page.getByRole("checkbox", { name: address, exact: true });
+	const confirmMail = page.getByRole("button", { name: "Erstellen & E-Mail einreihen", exact: true });
+	const post = (method) => page.waitForResponse((response) =>
+		response.url().endsWith(`.mahnung_workflow.${method}`), { timeout: 15_000 });
 	const letter = () => page.getByLabel("Briefvorlage für diesen Fall");
 	const account = page.locator(".mh-var-grid .mh-field", { hasText: "Empfänger-IBAN" }).locator("input");
 	const draftButton = () => page.getByRole("button", { name: "Als Draft speichern" });
@@ -1237,7 +1261,7 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 			fixtures.push(seedRealDunning(`${runId}-${day}`, `2026-05-${day}`, true));
 		}
 		const [standard, partial, ambiguous] = fixtures;
-		mail = prepareDunningMail(partial, confirmedAddress);
+		mail = prepareDunningMail(partial, ambiguous, confirmedAddress, otherAddress);
 		const templates = fixtures.map((fixture) => fixture.serienbrief_vorlage);
 		previousLetters = setRecommendationLetters([...templates, null]);
 		benchPython(`import frappe, json
@@ -1248,7 +1272,13 @@ lease.save()
 frappe.db.set_value("Dunning Type", ${JSON.stringify(standard.dunning_type)}, "hv_serienbrief_vorlage", ${JSON.stringify(standard.serienbrief_vorlage)})
 for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.serienbrief_vorlage))}):
     doc = frappe.get_doc("Serienbrief Vorlage", template)
-    doc.content = "<p>Briefvariante-" + str(i) + " {{ ansprechpartner }} {{ kontonummer }}</p>"
+    doc.content = (
+        "<p>Briefvariante-" + str(i) + " {{ ansprechpartner }} {{ kontonummer }}</p>"
+        "<p>Debitor {{ objekt.customer.name }}</p>"
+        "{% for posten in objekt.overdue_payments %}"
+        "<p>Vertrag {{ posten.sales_invoice.mietvertrag.name }} Beleg {{ posten.sales_invoice.name }}</p>"
+        "{% endfor %}"
+    )
     doc.append("variables", {"variable": "kontonummer", "label": "Empfänger-IBAN", "variable_type": "String", "optional": 1})
     if i == 1:
         doc.append("variablenbelegungen", {"bezeichnung": "Teilzahlungskonto", "ist_standard": 1,
@@ -1256,6 +1286,8 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
     if i == 0:
         doc.variablen_werte = json.dumps({"kontonummer": {"value": "TEST-IBAN-STANDARD"}})
     doc.save()
+for fixture in json.loads(${JSON.stringify(JSON.stringify(fixtures))}):
+    frappe.db.set_value("Sales Invoice", fixture["sales_invoice"], "mietvertrag", fixture["mietvertrag"])
 frappe.db.commit()`);
 		additionalInvoices = benchPython(`import frappe, json
 from hausverwaltung.cypress_fixtures import _ensure_test_item
@@ -1295,10 +1327,16 @@ print(json.dumps(names))`);
 		await openInvoice(settlement);
 		await expect(recommendation()).toContainText(standard.serienbrief_vorlage);
 		await letter().selectOption(partial.serienbrief_vorlage);
+		const mixedResponse = waitForPreview({ sales_invoice: ambiguous.sales_invoice });
 		await selectInvoice(ambiguous.sales_invoice).check();
+		expect((await mixedResponse).ok()).toBe(true);
 		await expect(page.getByText(/unterschiedliche oder nicht eindeutig zugeordnete Forderungen/)).toBeVisible();
 		await expect(recommendation()).toHaveCount(0);
 		await expect(letter()).toHaveValue(partial.serienbrief_vorlage);
+		const mixedText = await visiblePdfText();
+		expect(mixedText).toContain(ambiguous.mietvertrag);
+		expect(mixedText).toContain(settlement);
+		expect(mixedText).toContain(ambiguous.sales_invoice);
 
 		payments.push(bookDunningTestPayment({ sales_invoice: legacy }, 20));
 		await openInvoice(legacy);
@@ -1386,14 +1424,18 @@ print(json.dumps(names))`);
 		const previewBody = await previewResult.json();
 		expect(previewResult.ok(), previewBody.exception).toBe(true);
 		const preview = previewBody.message;
-		expect(pdfText(preview.pdf_base64)).toContain("Briefvariante-0 HV104-Fallwert TEST-IBAN-STANDARD");
+		const previewText = pdfText(preview.pdf_base64);
+		expect(previewText).toContain("Briefvariante-0 HV104-Fallwert TEST-IBAN-STANDARD");
+		expect(previewText).toContain(`Vertrag ${partial.mietvertrag} Beleg ${partial.sales_invoice}`);
+		expect(previewText).not.toContain(ambiguous.sales_invoice);
 		await expect(page.locator(".mh-pdf-preview-frame")).toBeVisible();
 		await captureLetterChoice("briefauswahl-teilzahlung.png");
 		expect(dunningsForInvoice(partial.sales_invoice)).toHaveLength(0);
 
-		await page.getByRole("button", { name: "E-Mail", exact: true }).click();
-		const submit = page.getByRole("button", { name: "Erstellen & E-Mail einreihen", exact: true });
-		await expect(submit).toBeDisabled();
+		await emailChannel.click();
+		await expect(confirmMail).toBeDisabled();
+		await expect(recipient(confirmedAddress)).not.toBeChecked();
+		await expect(recipient(otherAddress)).toHaveCount(0);
 		await draftButton().click();
 		await expect(page.getByRole("heading", { name: "Mahnung-Draft erstellt" })).toBeVisible();
 		const [draft] = dunningsForInvoice(partial.sales_invoice);
@@ -1411,12 +1453,11 @@ frappe.db.commit()`);
 		expect(draftVariables.kontonummer).toBe("TEST-IBAN-STANDARD");
 		await page.getByRole("button", { name: "Schließen", exact: true }).click();
 
-		await expect(submit).toBeDisabled();
-		await page.getByRole("checkbox", { name: confirmedAddress, exact: true }).check();
+		await expect(confirmMail).toBeDisabled();
+		await recipient(confirmedAddress).check();
 
-		const finalResponse = page.waitForResponse((response) =>
-			response.url().includes("mahnung_workflow.create_dunning"), { timeout: 15_000 });
-		await submit.click();
+		const finalResponse = post("create_dunning");
+		await confirmMail.click();
 		const finalResult = await finalResponse;
 		const finalBody = await finalResult.json();
 		expect(finalResult.ok(), finalBody.exception).toBe(true);
@@ -1432,14 +1473,25 @@ frappe.db.commit()`);
 		const attachment = await page.request.get(final.pdf);
 		expect(attachment.ok()).toBe(true);
 		const finalText = pdfText((await attachment.body()).toString("base64"));
-		expect(finalText).toContain("Briefvariante-0 HV104-Fallwert TEST-IBAN-STANDARD");
+		expect(finalText).toBe(previewText);
 		const failed = processDunningMail(final.dunning, final.email_queue, true);
 		expect(failed).toMatchObject({ status: "Error", recipient: confirmedAddress });
 		await page.locator(".mh-sent-card").getByRole("button", { name: "Schließen" }).click();
 		const historyButton = page.getByRole("button", { name: new RegExp(final.dunning) });
 		await historyButton.click();
 		await expect(page.locator(".mh-past-status")).toContainText("E-Mail-Versand fehlgeschlagen");
-		await page.getByRole("button", { name: "E-Mail erneut einreihen", exact: true }).click();
+		const retry = page.getByRole("button", { name: "E-Mail erneut einreihen", exact: true });
+		changeDunningMailAddress(partial.contact, "hv113-changed@example.invalid");
+		const rejectedRetry = post("retry_dunning_email");
+		await retry.click();
+		expect((await rejectedRetry).ok()).toBe(false);
+		const staleAddressDialog = page.getByRole("dialog").filter({ hasText: /bestätigte Empfängerliste passt nicht mehr/ });
+		await expect(staleAddressDialog).toBeVisible();
+		await page.keyboard.press("Escape");
+		await expect(staleAddressDialog).toBeHidden();
+		await expect(page.locator(".mh-past-status")).toContainText("E-Mail-Versand fehlgeschlagen");
+		changeDunningMailAddress(partial.contact, confirmedAddress);
+		await retry.click();
 		await expect(page.locator(".mh-past-status")).toContainText("E-Mail eingereiht");
 		const sent = processDunningMail(final.dunning, final.email_queue, false);
 		expect(sent).toMatchObject({
@@ -1451,10 +1503,6 @@ frappe.db.commit()`);
 		await historyButton.click();
 		await expect(page.locator(".mh-past-status")).toContainText("E-Mail versendet");
 		await page.locator(".mh-past-foot-actions").getByRole("button", { name: "Schließen", exact: true }).click();
-		await writeFile(testInfo.outputPath("vorlage-und-pdf.json"), JSON.stringify({
-			draft, draftVariables, final, finalText, smtpStatuses: [failed.status, sent.status],
-		}, null, 2));
-
 		await page.getByRole("button", { name: /Fall 2 von 3 überspringen/ }).click();
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(ambiguous.customer);
 		await expect(page.getByText(/Mehrere Briefregeln treffen zu/)).toBeVisible();
@@ -1475,8 +1523,51 @@ frappe.db.commit()`);
 		await expect(page.getByText("Wählen Sie mindestens einen offenen Posten aus.")).toBeVisible();
 		await expect(recommendation()).toHaveCount(0);
 		await expect(draftButton()).toBeDisabled();
+
+		await openInvoice(settlement);
+		await chooseAndCheckPdf({ sales_invoice: settlement }, partial.serienbrief_vorlage, "Briefvariante-1");
+		const secondPreview = await visiblePdfText();
+		expect(secondPreview).toContain(`Vertrag ${ambiguous.mietvertrag} Beleg ${settlement}`);
+		expect(secondPreview).not.toContain(partial.sales_invoice);
+		await emailChannel.click();
+		await expect(recipient(confirmedAddress)).not.toBeChecked();
+		await expect(recipient(otherAddress)).not.toBeChecked();
+		await recipient(confirmedAddress).check();
+		const secondResponse = post("create_dunning");
+		await confirmMail.click();
+		const secondResult = await secondResponse;
+		const secondBody = await secondResult.json();
+		expect(secondResult.ok(), secondBody.exception).toBe(true);
+		secondFinal = secondBody.message;
+		expect(secondFinal.email_queue).not.toBe(final.email_queue);
+		expect(secondFinal.email_recipients).toEqual([confirmedAddress]);
+		expect(dunningsForInvoice(settlement)).toEqual([expect.objectContaining({
+			name: secondFinal.dunning, customer: ambiguous.customer, sales_invoice: settlement,
+			hv_serienbrief_vorlage: partial.serienbrief_vorlage, docstatus: 1,
+		})]);
+		const stopped = processDunningMail(secondFinal.dunning, secondFinal.email_queue, true);
+		expect(stopped).toMatchObject({ status: "Error", recipient: confirmedAddress });
+		expect(pdfText(stopped.pdf)).toBe(secondPreview);
+		await page.locator(".mh-sent-card").getByRole("button", { name: "Schließen" }).click();
+		await page.getByRole("button", { name: new RegExp(secondFinal.dunning) }).click();
+		await page.getByRole("button", { name: "Im Editor öffnen →" }).click();
+		await page.getByRole("button", { name: "Stornieren", exact: true }).click();
+		const cancelResponse = post("cancel_dunning");
+		await page.getByRole("dialog").locator(".modal-footer .btn-primary").click();
+		const cancelResult = await cancelResponse;
+		expect(cancelResult.ok()).toBe(true);
+		expect((await cancelResult.json()).message.docstatus).toBe(2);
+		expect(benchPython(`import frappe, json
+from hausverwaltung.hausverwaltung.overrides.email_queue import DUNNING_DISPATCH_CANCELLED
+queue = frappe.get_doc("Email Queue", ${JSON.stringify(secondFinal.email_queue)})
+print(json.dumps(queue.status == "Error" and queue.hv_dunning_dispatch == DUNNING_DISPATCH_CANCELLED))`)).toBe(true);
+
+		await writeFile(testInfo.outputPath("vorlage-und-pdf.json"), JSON.stringify({
+			draft, draftVariables, final, finalText, mixedText, secondFinal, secondPreview,
+			smtpStatuses: [failed.status, sent.status, stopped.status], rejectedStaleRetry: true, cancelled: true,
+		}, null, 2));
 	} finally {
-		if (mail) cleanupDunningMail(mail, final?.dunning);
+		if (mail) cleanupDunningMail(mail, [final?.dunning, secondFinal?.dunning].filter(Boolean));
 		if (previousLetters) setRecommendationLetters(previousLetters);
 		for (const payment of payments.reverse()) {
 			benchPython(`import frappe
@@ -1487,6 +1578,11 @@ frappe.db.commit()`);
 		if (additionalInvoices.length) {
 			benchPython(`import frappe
 assert frappe.conf.hv_disposable_test_site
+if ${secondFinal ? "True" : "False"}:
+    dunning = frappe.get_doc("Dunning", ${JSON.stringify(secondFinal?.dunning || "")})
+    if dunning.docstatus == 1:
+        dunning.cancel()
+    frappe.delete_doc("Dunning", dunning.name, force=True)
 for name in ${JSON.stringify(additionalInvoices)}:
     invoice = frappe.get_doc("Sales Invoice", name)
     invoice.cancel()
