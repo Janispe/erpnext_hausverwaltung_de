@@ -90,7 +90,7 @@ class TestDunningLetterEvidence(unittest.TestCase):
 			for name, _, unit, reference, _ in cases
 		]
 		items = [
-			frappe._dict(parent=name, item_code=code, wohnung=item_unit)
+			frappe._dict(parent=name, item_code=code, wohnung=item_unit, net_amount=100)
 			for name, codes, _, _, item_unit in cases
 			for code in codes
 		]
@@ -103,6 +103,30 @@ class TestDunningLetterEvidence(unittest.TestCase):
 		with patch.object(frappe, "get_all") as get_all:
 			self.assertEqual(mahnung_workflow._invoice_claim_types(None, invoices), {})
 		get_all.assert_not_called()
+
+	def test_legacy_marker_can_only_disprove_tenancy_identity(self):
+		contract = frappe._dict(name="MV-1", wohnung="W-1")
+		invoices = [
+			frappe._dict(name="legacy", wohnung="W-1", remarks="[MV:MV-2]"),
+			frappe._dict(name="conflicting", wohnung="W-1", remarks="[MV:MV-2]", mietabrechnung_id="MV-1|05/2026"),
+			frappe._dict(name="malformed", wohnung="W-1", remarks="[MV:MV-1"),
+			frappe._dict(name="matching", wohnung="W-1", remarks="[MV:MV-1]"),
+			frappe._dict(name="marker-only", wohnung="W-1", remarks="[MV:MV-1] Miete"),
+		]
+		items = [
+			frappe._dict(parent=invoice.name, item_code="Miete", net_amount=100)
+			for invoice in invoices if invoice.name != "marker-only"
+		]
+		with patch.object(frappe, "get_all", return_value=items):
+			self.assertEqual(mahnung_workflow._invoice_claim_types(contract, invoices), {"matching": "miete"})
+
+	def test_advance_with_zero_net_rent_has_no_rent_claim(self):
+		contract = frappe._dict(name="MV-1", wohnung="W-1")
+		invoice = frappe._dict(name="advance", wohnung="W-1", mietabrechnung_id="MV-1|05/2026")
+		advance = frappe._dict(parent=invoice.name, item_code="Betriebskosten", net_amount=80)
+		rent = frappe._dict(parent=invoice.name, item_code="Miete", net_amount=0)
+		with patch.object(frappe, "get_all", return_value=[advance, rent]):
+			self.assertEqual(mahnung_workflow._invoice_claim_types(contract, [invoice]), {})
 
 	def test_contract_schedule_requires_current_rent_and_real_future_increase(self):
 		current = frappe._dict(art="Monatlich", von="2026-01-01", miete=800)

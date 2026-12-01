@@ -270,6 +270,7 @@ def _contract_rent_type(contract, today: str) -> str | None:
     return None
 
 
+LEASE_MARKER = re.compile(r"\[MV:([^\]\r\n]+)\]")
 RENT_ITEMS = {"Miete", "Betriebskosten", "Heizkosten", "Untermietzuschlag", "Garage/Stellplatz"}
 SETTLEMENT_ITEMS = {"BK Nachzahlung": "bk_nachzahlung", "HK Nachzahlung": "hk_nachzahlung"}
 OTHER_ITEMS = {"Mahngebuehr", "Mahnung", "Mahngebühr", "Sonstiges", "Sonstige"}
@@ -287,7 +288,7 @@ def _invoice_claim_types(contract, invoices: list) -> dict[str, str]:
             "parenttype": "Sales Invoice", "parentfield": "items",
             "parent": ["in", [invoice.name for invoice in invoices]],
         },
-        fields=["parent", "item_code", "wohnung"],
+        fields=["parent", "item_code", "wohnung", "net_amount"],
     ):
         items_by_invoice.setdefault(row.parent, []).append(row)
 
@@ -304,8 +305,15 @@ def _invoice_claim_types(contract, invoices: list) -> dict[str, str]:
             if lease != contract.name or not re.fullmatch(r"(?:0[1-9]|1[0-2])/\d{4}", period):
                 continue
 
+        # Historical markers can disprove the identity, but cannot establish a claim type.
+        remarks = invoice.remarks or ""
+        markers = LEASE_MARKER.findall(remarks)
+        if remarks.count("[MV:") != len(markers) or any(marker.strip() != contract.name for marker in markers):
+            continue
+
         codes = {row.item_code for row in items}
-        if "Miete" in codes and codes <= RENT_ITEMS:
+        net_rent = sum(flt(row.net_amount) for row in items if row.item_code == "Miete")
+        if net_rent > 0 and codes <= RENT_ITEMS:
             claims[invoice.name] = "miete"
         elif len(codes) == 1 and (kind := SETTLEMENT_ITEMS.get(next(iter(codes)))):
             claims[invoice.name] = kind
