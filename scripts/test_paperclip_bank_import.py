@@ -43,6 +43,21 @@ class BankWorkerTests(unittest.TestCase):
         self.assertEqual(request.call_args.args[1]["snapshot"], "server-snapshot")
 
     @patch.object(worker, "request")
+    def test_manual_client_sends_the_server_snapshot(self, request):
+        request.side_effect = [
+            {"message": {"import_name": "BAI-TEST", "package": "BANK-123",
+                         "existing_package": None, "rows": [self.row], "snapshot": "123",
+                         "bank_account": "Demo Bank"}},
+            {"data": {"company": "Demo"}},
+            {"message": {"package": "BANK-123"}},
+        ]
+        statement = worker.read_statement("BAI-TEST")
+        self.assertEqual(worker.publish(statement, self.decisions), {"package": "BANK-123"})
+        self.assertEqual(request.call_args_list[0], call(
+            "/api/method/hausverwaltung.proposals.bank_dispatch.assignment?import_name=BAI-TEST"))
+        self.assertEqual(request.call_args.args[1]["snapshot"], "123")
+
+    @patch.object(worker, "request")
     def test_automatic_retry_confirms_existing_package_even_after_snapshot_changes(self, request):
         request.return_value = {"message": {"import_name": "BAI-TEST", "package": "BANK-AUTO-abc",
                                            "existing_package": "BANK-AUTO-abc"}}

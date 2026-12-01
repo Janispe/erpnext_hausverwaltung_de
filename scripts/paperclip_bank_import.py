@@ -34,32 +34,16 @@ def request(path, data=None):
         return json.load(response)
 
 
-ROW_FIELDS = ("name", "buchungstag", "betrag", "currency", "richtung", "iban", "auftraggeber",
-              "verwendungszweck", "party_type", "party", "bank_transaction", "payment_entry",
-              "payment_document", "journal_entry", "row_status", "error")
-
-
 def read_statement(name, dispatch_id=None):
     assigned = os.environ.get("HV_BANK_ALLOWED_IMPORT")
     if assigned and assigned != name:
         raise ValueError("Dieser Pilotzugang ist an einen anderen Import gebunden.")
+    params = {"import_name": name}
     if dispatch_id:
-        params = urllib.parse.urlencode({"import_name": name, "dispatch_id": dispatch_id})
-        statement = request("/api/method/hausverwaltung.proposals.bank_dispatch.assignment?" + params)["message"]
-        if statement["existing_package"]:
-            return statement
-    else:
-        doc = request("/api/resource/Bankauszug%20Import/" + urllib.parse.quote(name, safe=""))["data"]
-        rows = [{key: row.get(key) for key in ROW_FIELDS} for row in doc.get("rows", [])]
-        if not rows:
-            raise ValueError("Der Bankauszug enthält noch keine Importzeilen.")
-        snapshot = digest([doc["name"], doc["bank_account"], rows])
-        package = "BANK-" + snapshot
-        path = "/api/method/hausverwaltung.hausverwaltung.page.bankimport_v2.bankimport_v2.get_overview"
-        overview = request(path, {"import_name": doc["name"]})["message"]
-        current = (overview["import"].get("ki") or {}).get("package")
-        statement = {"import_name": doc["name"], "bank_account": doc["bank_account"], "rows": rows,
-                     "snapshot": snapshot, "package": package, "existing_package": current if current == package else None}
+        params["dispatch_id"] = dispatch_id
+    statement = request("/api/method/hausverwaltung.proposals.bank_dispatch.assignment?" + urllib.parse.urlencode(params))["message"]
+    if statement["existing_package"]:
+        return statement
     bank = request("/api/resource/Bank%20Account/" + urllib.parse.quote(statement["bank_account"], safe=""))["data"]
     return statement | {"company": bank.get("company")}
 
@@ -92,9 +76,7 @@ def publish(statement, decisions):
                                       "fingerprint": fingerprint, "parameters": step["parameters"]}})
         lanes.append({"row": row["name"], "steps": steps})
     data = {"import_name": statement["import_name"], "package": statement["package"],
-            "lanes": lanes, "reason": decisions.get("reason", "")}
-    if automatic:
-        data["snapshot"] = statement["snapshot"]
+            "lanes": lanes, "reason": decisions.get("reason", ""), "snapshot": statement["snapshot"]}
     return request("/api/method/hausverwaltung.proposals.bank_packages.publish", data)["message"]
 
 

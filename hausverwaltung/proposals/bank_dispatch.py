@@ -192,17 +192,24 @@ def check_package(agent, doc, package):
 
 
 @frappe.whitelist(methods=["GET"])
-def assignment(import_name, dispatch_id):
-	from .bank_packages import _agent
+def assignment(import_name, dispatch_id=None):
+	from .bank_packages import BANK_PREFIX, _agent, _latest
 
 	agent = _agent()
-	doc = _check_import(import_name, "read")
-	package = PACKAGE_PREFIX + dispatch_id
-	check_package(agent, doc, package)
-	existing = frappe.db.get_value("HV Proposal Package", package, "agent") == agent
+	doc = _check_import(import_name, "read" if dispatch_id else "write")
+	if not doc.rows:
+		frappe.throw("Der Bankauszug enthält noch keine Importzeilen.")
+	current_snapshot = snapshot(doc)
+	if dispatch_id:
+		package = PACKAGE_PREFIX + dispatch_id
+		check_package(agent, doc, package)
+	else:
+		package = BANK_PREFIX + current_snapshot
+	existing = (dispatch_id or _latest(import_name) == package) and (
+		frappe.db.get_value("HV Proposal Package", package, "agent") == agent
+	)
 	result = {"import_name": doc.name, "package": package, "existing_package": package if existing else None}
-	if not existing:
-		result["snapshot"] = snapshot(doc)
+	if not existing or not dispatch_id:
 		doc.apply_fieldlevel_read_permissions()
-		result.update(bank_account=doc.bank_account, rows=_review_rows(doc))
+		result.update(snapshot=current_snapshot, bank_account=doc.bank_account, rows=_review_rows(doc))
 	return result

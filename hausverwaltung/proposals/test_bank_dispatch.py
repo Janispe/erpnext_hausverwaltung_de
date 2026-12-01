@@ -212,6 +212,33 @@ class TestBankDispatch(unittest.TestCase):
 				frappe.db.commit()
 				self.assertEqual(bank_packages.open_requests(name), [])
 
+			bank_doc = frappe.get_doc("Bank Account", bank["bank_account"])
+			ledger = frappe.get_doc({
+				"doctype": "Account", "account_name": f"Testbank {key}", "company": bank["company"],
+				"parent_account": frappe.db.get_value("Account", bank_doc.account, "parent_account"),
+				"account_type": "Bank",
+			}).insert()
+			other_bank = frappe.get_doc({
+				"doctype": "Bank Account", "account_name": ledger.account_name, "company": bank["company"],
+				"is_company_account": 1, "account": ledger.name, "bank": bank_doc.bank,
+			}).insert()
+			frappe.share.add("Bankauszug Import", name, user=agent, read=1, write=1)
+			frappe.db.commit()
+			with self._agent(agent):
+				manual = dispatch.assignment(name)
+			frappe.db.set_value("Bankauszug Import", name, "bank_account", other_bank.name)
+			frappe.db.commit()
+			with self._agent(agent):
+				with self.assertRaisesRegex(frappe.ValidationError, "seit der Prüfung geändert"):
+					bank_packages.publish(name, manual["package"], lanes, snapshot=manual["snapshot"])
+			frappe.db.rollback()
+			frappe.db.set_value("Bankauszug Import", name, "bank_account", bank["bank_account"])
+			frappe.db.commit()
+			with self._agent(agent):
+				legacy_package = f"BANK-LEGACY-{key}"
+				self.assertEqual(bank_packages.publish(name, legacy_package, lanes), {"package": legacy_package})
+				frappe.db.commit()
+
 			frappe.db.set_value("Bankauszug Import", name, "csv_file", self._file(CSV.replace("17,00", "18,00")))
 			self.assertEqual(parse_csv(name)["count"], 2)
 			frappe.db.commit()

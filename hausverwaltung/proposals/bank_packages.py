@@ -192,7 +192,7 @@ def publish(import_name, package, lanes, reason="", snapshot=None):
 		if existing.agent != agent or existing.get("bank_run_hash") != request_hash:
 			frappe.throw("Paketkennung wird bereits verwendet.")
 		return {"package": package}
-	if bank_dispatch.automatic(package) and snapshot != bank_dispatch.snapshot(doc):
+	if (snapshot is not None or bank_dispatch.automatic(package)) and snapshot != bank_dispatch.snapshot(doc):
 		frappe.throw("Der Bankimport hat sich seit der Prüfung geändert. Bitte neu einlesen.")
 	previous = _latest(import_name, lock=True)
 	title = f"Kontoauszug {doc.title or doc.name} · {doc.bank_account}"[:140]
