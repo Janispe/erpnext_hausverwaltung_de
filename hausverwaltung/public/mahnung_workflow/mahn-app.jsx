@@ -401,11 +401,11 @@ function MahnApp() {
       try {
         const r = await window.MAHN_ACTIONS.createDunning({
           party: mieter.id, vorlageKey, tpl_id: vorlage.tpl_id,
-          mahndatum, fristTage, kanal, emailRecipients: confirmedRecipients,
+          mahndatum, fristTage, kanal,
           belege: posten.map((p) => p.beleg),
           mahngebuehr: gebuehr, zinssatz, zinsenAktiv,
           kontonummer, variablen: varValues, invoiceRemarks: selectedInvoiceRemarks,
-          summe, finalize,
+          summe, finalize, emailRecipients: confirmedRecipients,
         });
         const docs = r.docs || [{ id: r.dunning, desc: `Dunning-Doc · ${vorlage.label}`, amount: r.summe }];
         setSent({ ...r, vorlage: vorlage.label, mieter: mieter.name, kanal, docs, summe: r.summe ?? summe });
@@ -433,6 +433,9 @@ function MahnApp() {
   const openHistory = async (entry) => {
     try {
       const detail = await window.MAHN_ACTIONS?.getDunningDetail(entry.beleg);
+      if (detail) {
+        mieter.historie = mieter.historie.map((item) => item.beleg === detail.beleg ? detail : item);
+      }
       setPastDetail(detail || entry);
     } catch (e) {
       setToast("Versandstatus konnte nicht geladen werden: " + e.message);
@@ -519,9 +522,9 @@ function MahnApp() {
           <div className="mh-tenant-main">
             <div className="mh-tenant-kicker">Mahnempfänger</div>
             <div className="mh-tenant-row">
-              <select className="mh-tenant-select" value={mieterId} disabled={locked} onChange={(e) => setMieterId(e.target.value)}>
+              <select className="mh-tenant-select" value={mieterId} disabled={locked || sending} onChange={(e) => setMieterId(e.target.value)}>
                 {M.mieter.map((m) => (
-                  <option key={m.id} value={m.id}>{m.name}</option>
+                  <option key={m.id} value={m.id}>{m.name} · {m.einheit || m.id}</option>
                 ))}
               </select>
               <StufeBadgeMH stufe={recommendation.mahnstufe} label={`Erreichte Stufe der Auswahl: M${recommendation.mahnstufe}`} />

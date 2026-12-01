@@ -407,7 +407,6 @@ def _history_entry(dunning_name: str) -> dict:
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
         "beleg": doc.name,
-        **dispatch,
         "frist": str(doc.get("due_date") or ""),
         "belege": belege,
         "hauptforderung": outstanding,
@@ -415,6 +414,7 @@ def _history_entry(dunning_name: str) -> dict:
         "gebuehr": gebuehr,
         "summe": summe,
         "docs": _dispatch_document_links(doc, summe, dispatch),
+        **dispatch,
     }
 
 
@@ -460,12 +460,13 @@ def create_dunning(
     if len(customers) != 1:
         frappe.throw(_("Eine Mahnung darf nur Rechnungen eines Mieters enthalten."))
     customer = invoices[0].customer
+    new_due_date = add_days(posting_date or nowdate(), int(frist_tage or 7))
+
     if kanal not in {"Brief", "E-Mail", "Brief + E-Mail"}:
         frappe.throw(_("Bitte einen gültigen Versandweg auswählen."))
     recipients = []
     if _as_bool(finalize) and "E-Mail" in kanal:
         recipients = _confirmed_email_recipients(customer, email_recipients)
-    new_due_date = add_days(posting_date or nowdate(), int(frist_tage or 7))
 
     result = create_op_bulk_dunning(
         invoices_by_customer={customer: sales_invoices},
@@ -735,10 +736,16 @@ def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
     ))
     links = {"link_doctype": "Customer", "parenttype": "Contact"}
     contacts.update(frappe.get_all("Dynamic Link", filters={**links, "link_name": customer}, pluck="parent"))
-    shared = set(frappe.get_all(
-        "Dynamic Link", filters={**links, "parent": ["in", list(contacts)], "link_name": ["!=", customer]},
-        pluck="parent",
-    )) if contacts else set()
+    shared = set()
+    if contacts:
+        contact_names = sorted(contacts)
+        shared.update(frappe.get_all("Dynamic Link", filters={
+            **links, "parent": ["in", contact_names], "link_name": ["!=", customer],
+        }, pluck="parent"))
+        shared.update(frappe.get_all("Vertragspartner", filters={
+            "parenttype": "Mietvertrag", "parentfield": "mieter", "parent": ["!=", contracts[0]],
+            "mieter": ["in", contact_names],
+        }, pluck="mieter"))
 
     values = [frappe.db.get_value("Customer", customer, "email_id")]
     if contacts - shared:
@@ -801,7 +808,9 @@ def _dispatch_queue(doc, dispatch, *, for_update=False):
     except frappe.DoesNotExistError:
         frappe.clear_last_message()
         return None
-    if queue.reference_doctype == "Dunning" and queue.reference_name == doc.name:
+    if queue.reference_doctype != "Dunning" or queue.reference_name != doc.name:
+        return None
+    if {row.recipient for row in queue.recipients} == set(dispatch.get("recipients", [])):
         return queue
     return None
 
@@ -811,8 +820,9 @@ def _dispatch_details(doc) -> dict:
     queue = _dispatch_queue(doc, dispatch)
     status = _("Versandstatus unbekannt")
     can_retry = False
+    sent_to = sorted(row.recipient for row in queue.recipients if row.status == "Sent") if queue else []
     if queue:
-        if queue.status == "Sent":
+        if sent_to and len(sent_to) == len(queue.recipients):
             status = _("E-Mail versendet")
         elif queue.status == "Error":
             status = _("E-Mail-Versand fehlgeschlagen")
@@ -827,7 +837,7 @@ def _dispatch_details(doc) -> dict:
         "kanal": dispatch.get("kanal") or _("Unbekannt"),
         "status": status,
         "email_recipients": dispatch.get("recipients", []),
-        "email_sent_to": sorted(row.recipient for row in queue.recipients if row.status == "Sent") if queue else [],
+        "email_sent_to": sent_to,
         "email_queue": queue.name if queue else None,
         "can_retry_email": can_retry,
         "pdf": dispatch.get("pdf"),
@@ -859,13 +869,11 @@ def retry_dunning_email(dunning: str) -> dict:
     if not queue:
         frappe.throw(_("Für diese Mahnung ist kein nachweisbarer E-Mail-Auftrag vorhanden."))
     if queue.status == "Error":
-        recorded = set(dispatch.get("recipients", []))
-        if {row.recipient for row in queue.recipients} != recorded:
-            frappe.throw(_("Die Empfängerliste der Warteschlange wurde verändert."))
         pending = [row.recipient for row in queue.recipients if row.status != "Sent"]
-        _confirmed_email_recipients(doc.customer, pending)
-        # Keep the original queue, including the per-recipient Sent markers used by Frappe.
-        queue.db_set({"status": "Not Sent", "retry": 0, "error": None})
+        if pending:
+            _confirmed_email_recipients(doc.customer, pending)
+            # Keep the original queue, including the per-recipient Sent markers used by Frappe.
+            queue.db_set({"status": "Not Sent", "retry": 0, "error": None})
     return _dispatch_details(doc)
 
 
@@ -929,7 +937,6 @@ def get_dunning_detail(dunning: str) -> dict:
         "datum": str(doc.get("posting_date") or ""),
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
-        **dispatch,
         "frist": str(doc.get("due_date") or ""),
         "belege": belege,
         "hauptforderung": outstanding,
@@ -937,4 +944,5 @@ def get_dunning_detail(dunning: str) -> dict:
         "gebuehr": gebuehr,
         "summe": summe,
         "docs": _dispatch_document_links(doc, summe, dispatch),
+        **dispatch,
     }

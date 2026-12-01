@@ -533,7 +533,7 @@ async function installOpWorkflowMocks(page, state) {
 					objekt: row.wohnung || "",
 					einheit: "",
 					kostenstelle: row.kostenstelle || "",
-					email: "",
+					email_recipients: state.emailRecipients || [],
 					verbrauchertyp: "privat",
 					mahnstufe: row.mahnstufe || 0,
 					empf_vorlage: "zahlungserinnerung_hp",
@@ -579,9 +579,25 @@ async function installOpWorkflowMocks(page, state) {
 			await fulfillJson(route, {
 				dunning: `DUN-UI-CREATED-${state.createdDunnings.length}`,
 				summe: 286.11,
-				draft: true,
-				docstatus: 0,
+				draft: !state.emailRecipients,
+				docstatus: state.emailRecipients ? 1 : 0,
+				...(state.emailRecipients && {
+					status: "E-Mail eingereiht",
+					email_recipients: JSON.parse(args.email_recipients),
+				}),
 				docs: [{ id: `DUN-UI-CREATED-${state.createdDunnings.length}`, desc: "Dunning-Draft · Zahlungserinnerung - HP", amount: 286.11 }],
+			});
+			return;
+		}
+
+
+		if (method.endsWith("mahnung_workflow.get_dunning_detail") && state.emailRecipients) {
+			const recipients = JSON.parse(state.createdDunnings[0].email_recipients);
+			await fulfillJson(route, {
+				beleg: args.dunning, stufe: "Zahlungserinnerung - HP", datum: TODAY, frist: "2026-06-18",
+				kanal: "E-Mail", status: "E-Mail versendet",
+				email_recipients: recipients, email_sent_to: recipients,
+				belege: [], docs: [], summe: 286.11, hauptforderung: 286.11,
 			});
 			return;
 		}
@@ -783,6 +799,30 @@ test("OP-Workflow deckt komplexe Mahnwesen- und Offene-Posten-UI-Kanten ab", asy
 	expect(consoleErrors, "keine unerwarteten Console-Errors").toEqual([]);
 	expect(state.openItemsCalls.length).toBeGreaterThanOrEqual(3);
 	expect(state.mahnCalls.length).toBeGreaterThanOrEqual(3);
+});
+
+test("Mahneditor reiht ausschließlich bestätigte Adressen ein und aktualisiert den Versandstatus", async ({ page }) => {
+	const state = {
+		createdDunnings: [],
+		emailRecipients: ["confirmed@example.invalid", "unchecked@example.invalid"],
+	};
+	await login(page);
+	await installOpWorkflowMocks(page, state);
+	await page.goto("/app/mahnung-workflow?party=CUST-UI-MAHN");
+	await page.getByRole("button", { name: "E-Mail", exact: true }).click();
+	const submit = page.getByRole("button", { name: "Erstellen & E-Mail einreihen", exact: true });
+	await expect(submit).toBeDisabled();
+	await expect(page.getByRole("checkbox", { name: "unchecked@example.invalid" })).not.toBeChecked();
+	await page.getByRole("checkbox", { name: "confirmed@example.invalid" }).check();
+	await expect(submit).toBeEnabled();
+	await submit.click();
+	await expect(page.getByRole("heading", { name: "E-Mail eingereiht" })).toBeVisible();
+	expect(state.createdDunnings).toHaveLength(1);
+	expect(JSON.parse(state.createdDunnings[0].email_recipients)).toEqual(["confirmed@example.invalid"]);
+	await page.locator(".mh-sent-card").getByRole("button", { name: "Schließen" }).click();
+	await page.getByRole("button", { name: /DUN-UI-CREATED-1/ }).click();
+	await expect(page.locator(".mh-past-status")).toContainText("E-Mail versendet");
+	await expect(page.locator(".mh-past-body")).toContainText("Der Empfang ist unbestätigt.");
 });
 
 test("OP-Skonto-Vorschau erhält die Rechnungs-Cents bei halben Centbeträgen", async ({ page }, testInfo) => {
