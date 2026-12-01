@@ -510,13 +510,14 @@ def create_dunning(
 
     summe = flt(getattr(doc, "grand_total", 0) or getattr(doc, "outstanding_amount", 0) or sum(flt(si.outstanding_amount) for si in invoices))
     pdf_content = _render_dunning_pdf(doc)
-    email_queue = _send_dunning_email(doc, recipients=recipients, pdf_content=pdf_content) if recipients else None
+    queue = _send_dunning_email(doc, recipients=recipients, pdf_content=pdf_content) if recipients else None
     pdf_file = _save_dunning_pdf(doc, pdf_content)
     doc.db_set("hv_dispatch", frappe.as_json({
         "kanal": kanal,
         "recipients": recipients,
         "pdf": pdf_file.file_url,
-        "email_queue": email_queue,
+        "email_queue": queue.name if queue else None,
+        "communication": queue.communication if queue else None,
     }))
 
     dispatch = _dispatch_details(doc)
@@ -777,7 +778,7 @@ def _confirmed_email_recipients(customer: str, selected: str | list | None) -> l
     return sorted(set(selected))
 
 
-def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes) -> str:
+def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes):
     subject = _("Mahnung {0}").format(doc.name)
     message = _(
         "Sehr geehrte Damen und Herren,<br><br>"
@@ -796,7 +797,24 @@ def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes) -> st
     )
     if not getattr(queue_doc, "name", None) or {row.recipient for row in queue_doc.recipients} != set(recipients):
         frappe.throw(_("Die Warteschlange konnte die bestätigte Empfängerliste nicht übernehmen. Bitte prüfen Sie Versandkonto und Abmeldungen."))
-    return queue_doc.name
+    communication = frappe.get_doc({
+        "doctype": "Communication",
+        "communication_type": "Communication",
+        "communication_medium": "Email",
+        "sent_or_received": "Sent",
+        "delivery_status": "Scheduled",
+        "subject": subject,
+        "content": message,
+        "sender": queue_doc.sender,
+        "recipients": ", ".join(recipients),
+        "message_id": queue_doc.message_id,
+        "reference_doctype": "Dunning",
+        "reference_name": doc.name,
+    })
+    communication.flags.skip_add_signature = True
+    communication.insert(ignore_permissions=True)
+    queue_doc.db_set("communication", communication.name)
+    return queue_doc
 
 
 def _dispatch_queue(doc, dispatch, *, for_update=False):
@@ -808,7 +826,10 @@ def _dispatch_queue(doc, dispatch, *, for_update=False):
     except frappe.DoesNotExistError:
         frappe.clear_last_message()
         return None
-    if queue.reference_doctype != "Dunning" or queue.reference_name != doc.name:
+    if (
+        queue.reference_doctype != "Dunning" or queue.reference_name != doc.name
+        or queue.communication != dispatch.get("communication")
+    ):
         return None
     if {row.recipient for row in queue.recipients} == set(dispatch.get("recipients", [])):
         return queue
@@ -833,6 +854,16 @@ def _dispatch_details(doc) -> dict:
             status = _("E-Mail eingereiht")
     elif dispatch.get("kanal") == "Brief" and dispatch.get("pdf"):
         status = _("Brief-PDF erzeugt")
+    elif dispatch.get("communication") and not frappe.db.exists("Email Queue", dispatch.get("email_queue")):
+        evidence = frappe.db.get_value("Communication", {
+            "name": dispatch["communication"], "reference_doctype": "Dunning", "reference_name": doc.name,
+        }, ["delivery_status", "recipients"], as_dict=True)
+        if evidence and {address.strip() for address in (evidence.recipients or "").split(",")} == set(dispatch["recipients"]):
+            if evidence.delivery_status == "Sent":
+                status = _("E-Mail versendet")
+                sent_to = dispatch["recipients"]
+            elif evidence.delivery_status in {"Error", "Expired", "Bounced", "Rejected"}:
+                status = _("E-Mail-Versand fehlgeschlagen")
     return {
         "kanal": dispatch.get("kanal") or _("Unbekannt"),
         "status": status,
@@ -873,7 +904,7 @@ def retry_dunning_email(dunning: str) -> dict:
         if pending:
             _confirmed_email_recipients(doc.customer, pending)
             # Keep the original queue, including the per-recipient Sent markers used by Frappe.
-            queue.db_set({"status": "Not Sent", "retry": 0, "error": None})
+            queue.update_status("Not Sent", retry=0, error=None)
     return _dispatch_details(doc)
 
 

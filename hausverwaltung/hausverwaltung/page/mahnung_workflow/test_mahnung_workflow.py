@@ -376,6 +376,14 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			"customer": customer, "hv_is_dunning_fee_invoice": 1,
 		}, pluck="name"), [fee])
 
+		# Frappe periodically removes the queue; its Communication retains the final evidence.
+		self.assertEqual(frappe.db.get_value("Communication", queue.communication, "delivery_status"), "Sent")
+		frappe.db.delete("Email Queue", {"name": queue.name})
+		archived = mahnung_workflow.get_dunning_detail(dunning)
+		self.assertEqual(archived["status"], "E-Mail versendet")
+		self.assertEqual(archived["email_sent_to"], selected)
+		self.assertIsNone(archived["email_queue"])
+
 	def test_previews_and_drafts_do_not_send_and_history_needs_evidence(self):
 		invoice = self._invoice()
 		args = {"sales_invoices": [invoice.name], "dunning_type": self._letter_type(invoice),
