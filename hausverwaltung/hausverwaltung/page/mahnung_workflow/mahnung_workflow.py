@@ -152,6 +152,7 @@ def _serienbrief_variable_metadata(template_name: str | None) -> dict[str, dict]
             "type": variable_type,
             "desc": description,
             "default": default.get("value") if isinstance(default, dict) else default,
+            "has_path": isinstance(default, dict) and bool(str(default.get("path") or "").strip()),
         }
     return metadata
 
@@ -370,7 +371,7 @@ def _load_vorlagen() -> list[dict]:
         serienbrief_vorlage = row.get("hv_serienbrief_vorlage")
         variable_metadata = _serienbrief_variable_metadata(serienbrief_vorlage)
         variablenbelegungen = _serienbrief_variable_assignments(serienbrief_vorlage)
-        variablen = [
+        stufen_variablen = [
             {"name": "frist_tage", "type": "Zahl", "default": "7", "desc": "Zahlungsfrist in Tagen"},
             {
                 "name": "mahngebuehr",
@@ -380,10 +381,13 @@ def _load_vorlagen() -> list[dict]:
             },
             {"name": "kontonummer", "type": "String", "default": _absender().get("iban") or "", "desc": "Empfänger-IBAN"},
         ]
+        variablen = [field.copy() for field in stufen_variablen]
         for field in variablen:
-            default = variable_metadata.get(field["name"], {}).get("default")
-            if default is not None:
-                field["default"] = default
+            metadata = variable_metadata.get(field["name"], {})
+            if metadata.get("has_path"):
+                field.update(has_path=True, default=None)
+            elif metadata.get("default") is not None:
+                field["default"] = metadata["default"]
         werte_rows = []
         if has_serienbrief_werte:
             try:
@@ -396,9 +400,14 @@ def _load_vorlagen() -> list[dict]:
                 continue
             scrubbed = frappe.scrub(variable)
             metadata = variable_metadata.get(scrubbed) or {}
+            stage_field = next((v for v in stufen_variablen if v["name"] == scrubbed), None)
+            if stage_field is None:
+                stage_field = {"name": scrubbed, "type": "String", "desc": variable}
+                stufen_variablen.append(stage_field)
+            stage_field.update(default=wert.get("wert") if wert.get("wert") is not None else "", configured=True)
             existing = next((v for v in variablen if v["name"] == scrubbed), None)
             if existing:
-                existing["default"] = wert.get("wert") if wert.get("wert") is not None else ""
+                existing["default"] = stage_field["default"]
                 existing["type"] = metadata.get("type") or existing["type"]
                 existing["desc"] = metadata.get("desc") or existing["desc"]
                 continue
@@ -406,7 +415,7 @@ def _load_vorlagen() -> list[dict]:
                 {
                     "name": scrubbed,
                     "type": metadata.get("type") or "String",
-                    "default": wert.get("wert") or "",
+                    "default": stage_field["default"],
                     "desc": metadata.get("desc") or variable,
                 }
             )
@@ -419,7 +428,8 @@ def _load_vorlagen() -> list[dict]:
                     "name": variable,
                     "label": metadata.get("label") or variable,
                     "type": metadata.get("type") or "String",
-                    "default": metadata["default"] if metadata["default"] is not None else "",
+                    "default": None if metadata["has_path"] else metadata["default"],
+                    "has_path": metadata["has_path"],
                     "desc": metadata.get("desc") or variable,
                 }
             )
@@ -455,6 +465,7 @@ def _load_vorlagen() -> list[dict]:
                 "gebuehr": flt(row.get("dunning_fee")),
                 "zinsen": flt(row.get("rate_of_interest")) > 0,
                 "variablen": variablen,
+                "stufen_variablen": stufen_variablen,
                 "variablenbelegungen": variablenbelegungen,
                 "betreff": f"{label} — Objekt {{objekt}}",
                 "einleitung": "bitte gleichen Sie die unten aufgeführten offenen Forderungen bis zum {frist} aus.",

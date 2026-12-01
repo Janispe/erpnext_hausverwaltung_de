@@ -1122,9 +1122,11 @@ assert not frappe.db.exists("Email Account", {"enable_outgoing": 1})
 previous = frappe.db.get_default("suspend_email_queue")
 frappe.db.set_default("suspend_email_queue", 1)
 contact = frappe.get_doc("Contact", ${JSON.stringify(fixture.contact)})
+contact.update({"first_name": "Alex", "last_name": "Muster"})
 contact.append("email_ids", {"email_id": ${JSON.stringify(address)}, "is_primary": 1})
 contact.save()
 other_contact = frappe.get_doc("Contact", ${JSON.stringify(other.contact)})
+other_contact.update({"first_name": "Bela", "last_name": "Muster"})
 other_contact.append("email_ids", {"email_id": ${JSON.stringify(otherAddress)}, "is_primary": 1})
 other_contact.save()
 other_lease = frappe.get_doc("Mietvertrag", ${JSON.stringify(other.mietvertrag)})
@@ -1221,6 +1223,15 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 	const tenant = page.locator(".mh-tenant-select");
 	const frame = page.getByTitle("Vorschau des Mahnungsschreibens");
 	const previewRoute = "**/api/method/**.render_dunning_preview_pdf";
+	const previewFailure = (message) => ({
+		status: 417,
+		json: {
+			exc_type: "ValidationError",
+			_server_messages: JSON.stringify([JSON.stringify({ message, raise_exception: 1 })]),
+		},
+	});
+	const nextPaint = () => page.evaluate(() =>
+		new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 	const waitForPreview = (fixture) => page.waitForResponse((response) =>
 		response.url().endsWith(".render_dunning_preview_pdf")
 		&& (response.request().postData() || "").includes(fixture.sales_invoice), { timeout: 15_000 });
@@ -1264,8 +1275,15 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 		mail = prepareDunningMail(partial, ambiguous, confirmedAddress, otherAddress);
 		const templates = fixtures.map((fixture) => fixture.serienbrief_vorlage);
 		previousLetters = setRecommendationLetters([...templates, null]);
-		benchPython(`import frappe, json
+		const pathIban = benchPython(`import frappe, json
 from frappe.utils import add_years, nowdate
+from hausverwaltung.cypress_fixtures import ensure_bankimport_bank_account
+bank = frappe.get_doc("Bank Account", ensure_bankimport_bank_account()["bank_account"])
+assert bank.iban and bank.account
+for property_name in ${JSON.stringify(fixtures.map((fixture) => fixture.immobilie))}:
+    property_doc = frappe.get_doc("Immobilie", property_name)
+    property_doc.append("bankkonten", {"konto": bank.account, "ist_hauptkonto": 1})
+    property_doc.save()
 lease = frappe.get_doc("Mietvertrag", ${JSON.stringify(ambiguous.mietvertrag)})
 lease.append("miete", {"von": add_years(nowdate(), 1), "miete": 135, "art": "Monatlich"})
 lease.save()
@@ -1285,8 +1303,11 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
             "werte": json.dumps({"kontonummer": {"value": "TEST-IBAN-TEILZAHLUNG"}})})
     if i == 0:
         doc.variablen_werte = json.dumps({"kontonummer": {"value": "TEST-IBAN-STANDARD"}})
+    if i == 2:
+        doc.variablen_werte = json.dumps({"kontonummer": {"path": "objekt.mietvertrag.wohnung.immobilie.bank_konto.iban"}})
     doc.save()
-frappe.db.commit()`);
+frappe.db.commit()
+print(json.dumps(bank.iban))`);
 		additionalInvoices = benchPython(`import frappe, json
 from hausverwaltung.cypress_fixtures import _ensure_test_item
 assert frappe.conf.hv_disposable_test_site
@@ -1355,6 +1376,10 @@ print(json.dumps(names))`);
 		await expect(frame).toHaveCount(0);
 		await expect(letter().locator('option[value=""]')).toContainText(standard.serienbrief_vorlage);
 		await chooseAndCheckPdf(standard, "", "Briefvariante-0");
+		expect(await visiblePdfText()).toContain("TEST-IBAN-STANDARD");
+		await chooseAndCheckPdf(standard, ambiguous.serienbrief_vorlage, pathIban);
+		await expect(account).toHaveValue("");
+		expect(await visiblePdfText()).not.toContain("TEST-IBAN-STANDARD");
 		await chooseAndCheckPdf(standard, partial.serienbrief_vorlage, "Briefvariante-1");
 		await chooseAndCheckPdf(standard, "", "Briefvariante-0");
 		await expect(draftButton()).toBeEnabled();
@@ -1384,17 +1409,49 @@ print(json.dumps(names))`);
 			await expect(letter()).toHaveValue("__choose__");
 			await expect(frame).toHaveCount(0);
 			await expect(page.getByText("Bitte eine Serienbriefvorlage für die Vorschau auswählen.")).toBeVisible();
-			await page.route(previewRoute, (route) => route.fulfill({ json: { message: {} } }), { times: 1 });
+			await page.route(previewRoute, (route) => route.fulfill(previewFailure("Der Posten ist bereits ausgeglichen.")), { times: 1 });
 			await letter().selectOption("");
 			await expect(page.getByText(/Die PDF-Vorschau konnte nicht geladen werden/)).toBeVisible();
+			await expect(page.locator(".mh-pdf-preview-error")).toContainText("Der Posten ist bereits ausgeglichen.");
+			await expect(page.locator(".modal.show")).toHaveCount(0);
 			await chooseAndCheckPdf(partial, partial.serienbrief_vorlage, "Briefvariante-1");
 		} finally {
-			await page.evaluate(async () => {
-				window.releaseDunningPreview?.();
-				await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-			});
+			await page.evaluate(() => window.releaseDunningPreview?.());
+			await nextPaint();
 		}
 		expect(await visiblePdfText()).toContain("Briefvariante-1");
+
+		let releaseError;
+		const heldError = new Promise((resolve) => { releaseError = resolve; });
+		const staleMessage = "Verspäteter Fehler des vorherigen Vertrags.";
+		const deliverError = async (route) => {
+			if (!(route.request().postData() || "").includes(partial.sales_invoice)) {
+				await route.continue();
+				return;
+			}
+			await heldError;
+			await route.fulfill(previewFailure(staleMessage));
+		};
+		await page.route(previewRoute, deliverError);
+		const failedRequest = page.waitForRequest((request) =>
+			request.url().endsWith(".render_dunning_preview_pdf") && (request.postData() || "").includes(partial.sales_invoice));
+		const staleError = waitForPreview(partial);
+		try {
+			await letter().selectOption("");
+			await failedRequest;
+			await tenant.selectOption(standard.customer);
+			await chooseAndCheckPdf(standard, "", "Briefvariante-0");
+		} finally {
+			releaseError();
+		}
+		const failedPreview = await staleError;
+		expect(failedPreview.status()).toBe(417);
+		await failedPreview.finished();
+		await page.unroute(previewRoute, deliverError);
+		await nextPaint();
+		await expect(page.getByText(staleMessage)).toHaveCount(0);
+		await expect(page.locator(".modal.show")).toHaveCount(0);
+		expect(await visiblePdfText()).toContain("Briefvariante-0");
 
 		await chooseInvoices(fixtures);
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(standard.customer);

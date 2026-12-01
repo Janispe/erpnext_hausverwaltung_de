@@ -32,6 +32,17 @@
     return rows;
   }
 
+  function previewServerMessage(data) {
+    try {
+      const [first] = JSON.parse(data?._server_messages || "[]");
+      const message = typeof first === "string" ? JSON.parse(first)?.message : first?.message;
+      if (message) return new DOMParser().parseFromString(message, "text/html").body.textContent;
+    } catch {
+      // Some HTTP errors have no Frappe message envelope.
+    }
+    return data?._error_message || "";
+  }
+
   window.MAHN_ACTIONS = {
     async createDunning(payload) {
       const vorlage = window.MAHNUNG?.vorlageByKey?.[payload.vorlageKey] || {};
@@ -56,9 +67,15 @@
       return res.message;
     },
     async previewDunning(payload) {
-      const res = await frappe.call({
-        method: `${METHOD}.render_dunning_preview_pdf`,
-        args: {
+      // A late preview failure belongs to the preview that made the request.
+      // Avoid the global dialogs opened by frappe.call for HTTP errors.
+      const response = await fetch(`/api/method/${METHOD}.render_dunning_preview_pdf`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Frappe-CSRF-Token": frappe.csrf_token,
+        },
+        body: JSON.stringify({
           sales_invoices: JSON.stringify(payload.belege || []),
           dunning_type: payload.dunningType || null,
           posting_date: payload.mahndatum,
@@ -69,10 +86,11 @@
           serienbrief_vorlage: payload.serienbriefVorlage || null,
           serienbrief_werte: serializeSerienbriefWerte(payload),
           dunning: payload.dunning || null,
-        },
-        quiet: true,
+        }),
       });
-      return res.message;
+      const data = await response.json().catch(() => null);
+      if (!response.ok || data?.exc) throw new Error(previewServerMessage(data));
+      return data?.message;
     },
     async getDunningDetail(dunning) {
       const res = await frappe.call({ method: `${METHOD}.get_dunning_detail`, args: { dunning } });
