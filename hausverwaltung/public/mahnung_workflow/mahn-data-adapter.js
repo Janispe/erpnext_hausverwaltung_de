@@ -29,6 +29,30 @@
 
   const templateAfterSelection = (currentKey, recommendedKey, manual) => manual ? currentKey : recommendedKey;
 
+  function invoiceSelectionFromUrl(query) {
+    const params = new URLSearchParams(query);
+    const repeated = params.getAll("invoice");
+    return new Set((repeated.length ? repeated : (params.get("invoices") || "").split(",")).map((s) => s.trim()).filter(Boolean));
+  }
+
+  function selectedOpenInvoices(posten, requested) {
+    const available = (posten || []).map((p) => p.beleg);
+    return new Set(requested?.size ? available.filter((name) => requested.has(name)) : available);
+  }
+
+  function stageWithLetter(stage, letter) {
+    if (!letter || letter.name === stage.serienbrief_vorlage) return stage;
+    const base = (stage.variablen || []).filter((v) => ["frist_tage", "mahngebuehr", "kontonummer"].includes(v.name));
+    const variables = letter.variablen.map((v) => ({
+      ...v, default: v.default ?? stage.variablen?.find((item) => item.name === v.name)?.default ?? "",
+    }));
+    return {
+      ...stage, serienbrief_vorlage: letter.name,
+      variablen: [...base.filter((v) => !variables.some((item) => item.name === v.name)), ...variables],
+      variablenbelegungen: letter.variablenbelegungen,
+    };
+  }
+
   function createSubmissionGate() {
     let pending = false;
     return async (action, onBusy) => {
@@ -92,6 +116,7 @@
       mieter: ctx.mieter,
       vorlagen,
       vorlageByKey,
+      briefvorlagen: ctx.briefvorlagen || [],
       naechsteVorlageKey: (stufe) => {
         const nextStage = Math.min(3, Math.max(0, Number(stufe || 0)));
         return byStage.get(nextStage) || byStage.get(Math.min(3, nextStage + 1)) || fallbackKey;
@@ -107,6 +132,9 @@
   }
 
   window.MAHN_ADAPTER = {
+    invoiceSelectionFromUrl,
+    selectedOpenInvoices,
+    stageWithLetter,
     recommendationFor,
     templateAfterSelection,
     createSubmissionGate,

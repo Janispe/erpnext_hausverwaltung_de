@@ -230,5 +230,45 @@ class TestSerienbriefVariableAssignments(unittest.TestCase):
 		self.assertEqual(mahnung_workflow._serienbrief_variable_assignments(None), [])
 
 
+class TestCaseSpecificDunningLetters(unittest.TestCase):
+	def test_lists_readable_dunning_letters_with_scalar_defaults_and_assignments(self):
+		template = frappe._dict(variablen_werte='{"Frist": {"value": 0}}', variables=[
+			frappe._dict(variable="Frist", variable_type="Zahl"),
+			frappe._dict(variable="vertrag", variable_type="Doctype"),
+		], variablenbelegungen=[])
+		with (
+			patch.object(frappe.db, "exists", return_value=True),
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(frappe, "get_list", return_value=["Mietbrief"]) as get_list,
+			patch.object(frappe, "get_cached_doc", return_value=template),
+		):
+			letters = mahnung_workflow._load_briefvorlagen()
+		self.assertEqual(get_list.call_args.kwargs["filters"], {"haupt_verteil_objekt": "Dunning"})
+		self.assertEqual(letters[0]["name"], "Mietbrief")
+		self.assertEqual([(v["name"], v["default"]) for v in letters[0]["variablen"]], [("frist", 0)])
+
+	def test_explicit_letter_requires_permission_and_dunning_compatibility(self):
+		template = frappe._dict(haupt_verteil_objekt="Sales Invoice", check_permission=MagicMock())
+		with patch.object(frappe, "get_doc", return_value=template):
+			with self.assertRaises(frappe.ValidationError):
+				mahnung_workflow._validate_letter_choice("Rechnung", "M1")
+			template.haupt_verteil_objekt = "Dunning"
+			mahnung_workflow._validate_letter_choice("Teilzahlung", "M1")
+			template.check_permission.side_effect = frappe.PermissionError
+			with self.assertRaises(frappe.PermissionError):
+				mahnung_workflow._validate_letter_choice("Teilzahlung", "M1")
+
+	def test_untyped_template_only_as_an_existing_stage_default(self):
+		template = frappe._dict(check_permission=MagicMock())
+		with (
+			patch.object(frappe, "get_doc", return_value=template),
+			patch.object(frappe.db, "has_column", return_value=True),
+			patch.object(frappe.db, "get_value", return_value="Alter Standard"),
+		):
+			mahnung_workflow._validate_letter_choice("Alter Standard", "M1")
+			with self.assertRaises(frappe.ValidationError):
+				mahnung_workflow._validate_letter_choice("Andere Vorlage", "M1")
+
+
 if __name__ == "__main__":
 	unittest.main()

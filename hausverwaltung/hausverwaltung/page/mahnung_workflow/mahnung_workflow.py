@@ -16,6 +16,7 @@ from frappe import _
 from frappe.utils import add_days, cint, date_diff, flt, nowdate
 
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
+    _parse_variable_values,
     _resolve_dunning_type,
     _submitted_dunning_count,
 )
@@ -69,6 +70,7 @@ def get_dunning_context(party: str | None = None) -> dict:
         "absender": _absender(),
         "mieter": [m for m in mieter if m],
         "vorlagen": vorlagen,
+        "briefvorlagen": _load_briefvorlagen(),
     }
 
 
@@ -171,6 +173,45 @@ def _serienbrief_variable_assignments(template_name: str | None) -> list[dict]:
             }
         )
     return assignments
+
+
+def _load_briefvorlagen() -> list[dict]:
+    """Only templates accessible to this user that explicitly render a Dunning."""
+    if not frappe.db.exists("DocType", "Serienbrief Vorlage") or not frappe.has_permission("Serienbrief Vorlage", "read"):
+        return []
+    names = frappe.get_list(
+        "Serienbrief Vorlage", filters={"haupt_verteil_objekt": "Dunning"},
+        pluck="name", order_by="name asc", limit_page_length=0,
+    )
+    letters = []
+    for name in names:
+        template = frappe.get_cached_doc("Serienbrief Vorlage", name)
+        defaults = _parse_variable_values(template.get("variablen_werte"))
+        fields = []
+        for variable, metadata in _serienbrief_variable_metadata(name).items():
+            if metadata["type"] not in {"Bool", "Datum", "String", "Text", "Zahl"}:
+                continue
+            entry = defaults.get(variable)
+            value = entry.get("value") if isinstance(entry, dict) else entry
+            fields.append({"name": variable, **metadata, "default": value})
+        letters.append({"name": name, "variablen": fields, "variablenbelegungen": _serienbrief_variable_assignments(name)})
+    return letters
+
+
+def _validate_letter_choice(template_name: str | None, dunning_type: str | None) -> None:
+    if not template_name:
+        return
+    template = frappe.get_doc("Serienbrief Vorlage", template_name)
+    template.check_permission("read")
+    if template.get("haupt_verteil_objekt") == "Dunning":
+        return
+    # A legacy, untyped template explicitly linked on the stage is still supported.
+    if not template.get("haupt_verteil_objekt") and dunning_type and (
+        frappe.db.has_column("Dunning Type", "hv_serienbrief_vorlage")
+        and frappe.db.get_value("Dunning Type", dunning_type, "hv_serienbrief_vorlage") == template_name
+    ):
+        return
+    frappe.throw(_("Bitte eine Serienbriefvorlage für Mahnungen auswählen."))
 
 
 def _load_vorlagen() -> list[dict]:
@@ -403,6 +444,7 @@ def _history_entry(dunning_name: str) -> dict:
         "datum": str(doc.get("posting_date") or ""),
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
+        "serienbrief_vorlage": doc.get("hv_serienbrief_vorlage"),
         "beleg": doc.name,
         "kanal": "Brief",
         "status": "Gebucht",
@@ -457,6 +499,9 @@ def create_dunning(
     if len(customers) != 1:
         frappe.throw(_("Eine Mahnung darf nur Rechnungen eines Mieters enthalten."))
     customer = invoices[0].customer
+    if not dunning_type or not frappe.db.exists("Dunning Type", dunning_type):
+        frappe.throw(_("Bitte einen gültigen Mahnungstyp auswählen."))
+    _validate_letter_choice(serienbrief_vorlage, dunning_type)
     email_recipients = _customer_email_recipients(customer) if "E-Mail" in (kanal or "") else []
     if "E-Mail" in (kanal or "") and not email_recipients:
         frappe.throw(_("Für {0} ist keine E-Mail-Adresse hinterlegt.").format(label_with_id("Customer", customer)))
@@ -630,6 +675,7 @@ def _build_transient_dunning(
     if not dunning_type or not frappe.db.exists("Dunning Type", dunning_type):
         frappe.throw(_("Bitte einen gültigen Mahnungstyp auswählen."))
 
+    _validate_letter_choice(serienbrief_vorlage, dunning_type)
     type_values = frappe.db.get_value(
         "Dunning Type", dunning_type, ["dunning_fee", "rate_of_interest"], as_dict=True
     ) or {}
@@ -834,6 +880,7 @@ def get_dunning_detail(dunning: str) -> dict:
         "datum": str(doc.get("posting_date") or ""),
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
+        "serienbrief_vorlage": doc.get("hv_serienbrief_vorlage"),
         "kanal": "Brief",
         "status": "Gebucht",
         "frist": str(doc.get("due_date") or ""),

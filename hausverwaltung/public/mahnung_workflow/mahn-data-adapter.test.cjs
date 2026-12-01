@@ -76,3 +76,45 @@ test("failed submission releases the gate for a deliberate retry", async () => {
   assert.equal(await submit(async () => "DUN-RETRY", (value) => busy.push(value)), "DUN-RETRY");
   assert.deepEqual(busy, [true, false, true, false]);
 });
+
+test("links keep only explicitly selected unpaid invoices, including names with comma and percent", () => {
+  const { invoiceSelectionFromUrl, selectedOpenInvoices } = sandbox.window.MAHN_ADAPTER;
+  sandbox.URLSearchParams = URLSearchParams;
+  const rows = [{ beleg: "SI,1%" }, { beleg: "SI-2" }];
+  const select = (query) => [...selectedOpenInvoices(rows, invoiceSelectionFromUrl(query))];
+  assert.deepEqual(select("?invoice=SI%2C1%25&invoice=SETTLED"), ["SI,1%"]);
+  assert.deepEqual(select("?invoices=SI-2%2CSETTLED"), ["SI-2"]);
+  assert.deepEqual(select("?invoices=SETTLED"), []);
+  assert.deepEqual(select(""), ["SI,1%", "SI-2"]);
+});
+
+test("a case-specific letter keeps the dunning stage and uses its own text variables", () => {
+  const stage = { dunning_type: "M2", gebuehr: 10, serienbrief_vorlage: "Standard", variablen: [
+    { name: "mahngebuehr", default: "10" }, { name: "aus_standard", default: "A" },
+  ] };
+  const letter = { name: "Staffelmiete", variablen: [{ name: "erhoehung", default: "20" }], variablenbelegungen: [] };
+  const { stageWithLetter } = sandbox.window.MAHN_ADAPTER;
+  assert.equal(stageWithLetter(stage, null), stage);
+  const updated = stageWithLetter(stage, letter);
+  assert.equal(updated.dunning_type, stage.dunning_type);
+  assert.equal(updated.gebuehr, 10);
+  assert.equal(updated.serienbrief_vorlage, "Staffelmiete");
+  assert.deepEqual([...updated.variablen].map((v) => v.name), ["mahngebuehr", "erhoehung"]);
+});
+
+test("preview, draft and final letter send the same explicit template to the server", async () => {
+  const calls = [];
+  const ctx = { window: { MAHNUNG: { vorlageByKey: { m2: { dunning_type: "M2", serienbrief_vorlage: "Standard" } } } },
+    frappe: { call: async (req) => { calls.push(req); return {message:{}}; } } };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "mahn-action-handlers.js"), "utf8"), ctx);
+  const actions = ctx.window.MAHN_ACTIONS;
+  const payload = { vorlageKey:"m2", dunningType:"M2", serienbriefVorlage:"Staffelmiete", belege:["TEST"] };
+  await actions.previewDunning(payload);
+  await actions.createDunning({...payload, finalize:false});
+  await actions.createDunning({...payload, finalize:true});
+  for (const {args} of calls) {
+    assert.equal(args.serienbrief_vorlage, "Staffelmiete");
+    assert.equal(args.dunning_type, "M2");
+  }
+  assert.deepEqual(calls.slice(1).map((call) => call.args.finalize), [0,1]);
+});

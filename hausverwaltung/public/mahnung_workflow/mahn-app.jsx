@@ -108,21 +108,13 @@ function MahnApp() {
     const p = new URLSearchParams(location.search).get("party");
     return M.mieter.find((m) => m.id === p)?.id || M.mieter[0].id;
   }, []);
-  const initialInvoices = useMemoApp(() => {
-    const raw = new URLSearchParams(location.search).get("invoices") || "";
-    return new Set(raw.split(",").map((v) => decodeURIComponent(v.trim())).filter(Boolean));
-  }, []);
+  const initialInvoices = useMemoApp(() => window.MAHN_ADAPTER.invoiceSelectionFromUrl(location.search), []);
 
   const [mieterId, setMieterId] = useStateApp(initialId);
   const mieter = useMemoApp(() => M.mieter.find((m) => m.id === mieterId), [mieterId]);
-  const selectedPostenFor = (m, useUrlSelection = false) => {
-    const all = (m?.posten || []).map((p) => p.beleg);
-    if (!useUrlSelection || m.id !== initialId || !initialInvoices.size) return new Set(all);
-
-    const available = new Set(all);
-    const fromUrl = [...initialInvoices].filter((name) => available.has(name));
-    return new Set(fromUrl.length ? fromUrl : all);
-  };
+  const selectedPostenFor = (m, useUrlSelection = false) => window.MAHN_ADAPTER.selectedOpenInvoices(
+    m?.posten, useUrlSelection && m.id === initialId ? initialInvoices : null
+  );
   const invoiceRemarksFor = (m) => Object.fromEntries(
     (m?.posten || []).map((p) => [p.beleg, p.bez || ""])
   );
@@ -142,7 +134,11 @@ function MahnApp() {
   // alle Vorlagen + Lookup (Standard zuerst, eigene danach)
   const alleVorlagen = useMemoApp(() => [...M.vorlagen, ...customVorlagen], [customVorlagen]);
   const vorlageMap = useMemoApp(() => Object.fromEntries(alleVorlagen.map((v) => [v.key, v])), [alleVorlagen]);
-  const vorlage = vorlageMap[vorlageKey] || M.vorlagen[0];
+  const stage = vorlageMap[vorlageKey] || M.vorlagen[0];
+  const [letterName, setLetterName] = useStateApp("");
+  const letters = M.briefvorlagen || [];
+  const withLetter = (v, name) => window.MAHN_ADAPTER.stageWithLetter(v, letters.find((letter) => letter.name === name));
+  const vorlage = withLetter(stage, letterName);
 
   const [mahndatum, setMahndatum] = useStateApp(M.TODAY);
   const [kanal, setKanal] = useStateApp("Brief");
@@ -176,7 +172,7 @@ function MahnApp() {
 
   // Vorlagen-Variablen initialisieren (frist_tage, mahngebuehr, kontonummer, generisch)
   const parseGeld = (s) => parseFloat(String(s).replace(/\./g, "").replace(",", ".")) || 0;
-  const applyVariablenbelegung = (v, assignment) => {
+  const applyVariablenbelegung = (v, assignment, keepAccount = false) => {
     const vars = v.variablen || [];
     const assignmentValues = assignment?.values || {};
     const assignedValue = (variable) => (
@@ -185,7 +181,9 @@ function MahnApp() {
         : variable.default ?? ""
     );
     const kn = vars.find((x) => x.name === "kontonummer");
-    setKontonummer(kn ? assignedValue(kn) : M.absender.iban);
+    if (!keepAccount || Object.prototype.hasOwnProperty.call(assignmentValues, "kontonummer")) {
+      setKontonummer(kn ? assignedValue(kn) : M.absender.iban);
+    }
     const rest = {};
     vars.forEach((x) => {
       if (!["frist_tage", "mahngebuehr", "kontonummer"].includes(x.name)) rest[x.name] = assignedValue(x);
@@ -231,6 +229,7 @@ function MahnApp() {
     const selection = selectedPostenFor(m, !!options.useUrlSelection);
     const empf = recommendationFor(m, selection).vorlageKey;
     setAutomaticVorlage(true);
+    setLetterName("");
     setVorlageKey(empf);
     setSelected(selection);
     setInvoiceRemarks(invoiceRemarksFor(m));
@@ -249,7 +248,7 @@ function MahnApp() {
 
   // Gebuchte Mahnung in der großen Seite öffnen → gesperrte Ansicht
   const openInEditor = (entry) => {
-    applyVorlage(entry.vorlageKey);
+    applyVorlage(entry.vorlageKey, { letter: entry.serienbrief_vorlage || "" });
     setMahndatum(entry.datum);
     const days = Math.max(1, Math.round((new Date(entry.frist) - new Date(entry.datum)) / 86400000));
     setFristTage(days);
@@ -267,14 +266,24 @@ function MahnApp() {
   };
 
   // Vorlagenwechsel → Textbausteine + Gebühr/Zinsen laden (Mieter bleibt)
-  const applyVorlage = (key, { manual = true } = {}) => {
+  const applyVorlage = (key, { manual = true, letter = letterName } = {}) => {
     setAutomaticVorlage(!manual);
     setVorlageKey(key);
-    const v = vorlageMap[key] || M.vorlageByKey[key];
-    if (!v) return;
+    const newStage = vorlageMap[key] || M.vorlageByKey[key];
+    if (!newStage) return;
+    const v = withLetter(newStage, letter);
+    setLetterName(letter);
     setBetreff(v.betreff); setEinleitung(v.einleitung); setSchluss(v.schluss);
     setGebuehr(v.gebuehr); setZinsenAktiv(v.zinsen);
     initVariablen(v);
+  };
+
+  const chooseLetter = (name) => {
+    setLetterName(name);
+    const v = withLetter(stage, name);
+    const assignment = (v.variablenbelegungen || []).find((a) => a.is_default);
+    setVariablenbelegung(assignment?.label || "");
+    applyVariablenbelegung(v, assignment, true);
   };
 
   useEffectApp(() => {
@@ -288,10 +297,11 @@ function MahnApp() {
     const name = (window.prompt("Name der neuen Vorlage:", "Eigene Vorlage " + (customVorlagen.length + 1)) || "").trim();
     if (!name) return;
     const key = "custom_" + Date.now();
-    const neu = { key, label: name, custom: true, stufe_nr: null, ton: "frei",
+    const neu = { key, label: name, custom: true, dunning_type: stage.dunning_type, serienbrief_vorlage: vorlage.serienbrief_vorlage, stufe_nr: stage.stufe_nr, ton: "frei",
       gebuehr, zinsen: zinsenAktiv, betreff, einleitung, schluss,
       variablen: vorlage.variablen || [], variablenbelegungen: vorlage.variablenbelegungen || [] };
     setCustomVorlagen((arr) => [...arr, neu]);
+    setLetterName("");
     setAutomaticVorlage(false);
     setVorlageKey(key);
     setToast(`Vorlage „${name}" gespeichert`);
@@ -381,7 +391,7 @@ function MahnApp() {
   const letterData = {
     mieter, vorlageLabel: vorlage.label,
     dunningType: vorlage.dunning_type,
-    serienbriefVorlage: vorlage.serienbrief_vorlage,
+    serienbriefVorlage: locked ? viewEntry.serienbrief_vorlage || vorlage.serienbrief_vorlage : vorlage.serienbrief_vorlage,
     dunning: locked ? viewEntry.beleg : null,
     mahndatum, frist, kanal, anrede, betreff, einleitung, schluss,
     fristTage,
@@ -403,7 +413,7 @@ function MahnApp() {
     if (window.MAHN_ACTIONS && window.MAHN_ACTIONS.createDunning) {
       try {
         const r = await window.MAHN_ACTIONS.createDunning({
-          party: mieter.id, vorlageKey, tpl_id: vorlage.tpl_id,
+          party: mieter.id, vorlageKey, dunningType: vorlage.dunning_type, serienbriefVorlage: vorlage.serienbrief_vorlage,
           mahndatum, fristTage, kanal,
           belege: posten.map((p) => p.beleg),
           mahngebuehr: gebuehr, zinssatz, zinsenAktiv,
@@ -557,12 +567,12 @@ function MahnApp() {
                     <button type="button" className="mh-add-btn" onClick={saveAsVorlage}>＋ Als Vorlage sichern</button>
                   </div>
                 )} />
-              <FieldMH label={'Vorlage wählen · Bibliothek › Kategorie „Mahnungen"'} full
-                hint={`Empfohlen für die Auswahl nach Stufe M${recommendation.mahnstufe}: „${M.vorlageByKey[recommendation.vorlageKey]?.label || ""}". Alle Vorlagen stammen aus dem Serienbrief-Modul.`}>
+              <FieldMH label="Mahnstufe" full
+                hint={`Empfehlung für die gewählten Posten: ${M.vorlageByKey[recommendation.vorlageKey]?.label || "–"}`}>
                 <div className="mh-vorlage-pick">
                   <select className="mh-vorlage-select" value={vorlageKey} disabled={locked}
                     onChange={(e) => applyVorlage(e.target.value)}>
-                    <optgroup label="Kategorie · Mahnungen">
+                    <optgroup label="Mahnstufen">
                       {M.vorlagen.map((v) => (
                         <option key={v.key} value={v.key}>
                           {v.label}{recommendation.vorlageKey === v.key ? "  ★ empfohlen" : ""}
@@ -592,6 +602,17 @@ function MahnApp() {
                   <span>{vorlage.gebuehr > 0 ? `${fmtEUR_mh(vorlage.gebuehr)} Gebühr` : "keine Gebühr"}{vorlage.zinsen ? " · Verzugszinsen" : ""}</span>
                   {vorlage.custom && <span className="is-custom">eigene Vorlage</span>}
                 </div>
+              </FieldMH>
+              <FieldMH label="Briefvorlage für diesen Fall" full>
+                {locked ? (
+                  <div className="mh-locked-val">{letterData.serienbriefVorlage || "Standard der Mahnstufe"}</div>
+                ) : (
+                  <select className="mh-input" aria-label="Briefvorlage für diesen Fall" value={letterName}
+                    onChange={(e) => chooseLetter(e.target.value)}>
+                    <option value="">{stage.serienbrief_vorlage ? `Standard der Mahnstufe · ${stage.serienbrief_vorlage}` : "Standard der Mahnstufe"}</option>
+                    {letters.map((letter) => <option key={letter.name} value={letter.name}>{letter.name}</option>)}
+                  </select>
+                )}
               </FieldMH>
               <div className="mh-field-row">
                 <FieldMH label="Mahndatum">
@@ -828,7 +849,7 @@ function MahnApp() {
           onClose={() => setPastDetail(null)}
           onOpenFull={openInEditor}
           onReuse={(entry) => {
-            applyVorlage(entry.vorlageKey);
+            applyVorlage(entry.vorlageKey, { letter: entry.serienbrief_vorlage || "" });
             const valid = new Set(mieter.posten.map((p) => p.beleg));
             setSelected(new Set(entry.belege.map((b) => b.beleg).filter((b) => valid.has(b))));
             setPastDetail(null);
