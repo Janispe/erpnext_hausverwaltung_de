@@ -114,22 +114,35 @@ test("letter rules use only the selected evidence and never break ties", () => {
 });
 
 test("a case-specific letter keeps the dunning stage and uses its own text variables", () => {
-  const stage = { dunning_type: "M2", gebuehr: 10, serienbrief_vorlage: "Standard", variablen: [
-    { name: "mahngebuehr", default: "10" }, { name: "aus_standard", default: "A" },
-  ] };
-  const letter = { name: "Staffelmiete", variablen: [{ name: "erhoehung", default: "20" }], variablenbelegungen: [] };
+  const fee = { name: "mahngebuehr", default: "10" };
+  const stage = { dunning_type: "M2", gebuehr: 10, serienbrief_vorlage: "Standard",
+    stufen_variablen: [fee, { name: "kontonummer", default: "SENDER" }],
+    variablen: [fee, { name: "kontonummer", default: "STANDARD" }, { name: "aus_standard", default: "A" }],
+  };
+  const letter = { name: "Staffelmiete", variablen: [
+    { name: "erhoehung", default: "20" }, { name: "kontonummer", has_path: true },
+  ], variablenbelegungen: [] };
   const { stageWithLetter } = sandbox.window.MAHN_ADAPTER;
   assert.equal(stageWithLetter(stage, null), stage);
   const updated = stageWithLetter(stage, letter);
   assert.equal(updated.dunning_type, stage.dunning_type);
   assert.equal(updated.gebuehr, 10);
   assert.equal(updated.serienbrief_vorlage, "Staffelmiete");
-  assert.deepEqual([...updated.variablen].map((v) => v.name), ["mahngebuehr", "erhoehung"]);
+  assert.deepEqual([...updated.variablen].map((v) => [v.name, v.default]), [
+    ["mahngebuehr", "10"], ["erhoehung", "20"], ["kontonummer", null],
+  ]);
+  const withStageOverride = { ...stage, stufen_variablen: [fee, { name: "kontonummer", default: "STAGE", configured: true }] };
+  assert.equal(stageWithLetter(withStageOverride, letter).variablen.find((v) => v.name === "kontonummer").default, "STAGE");
 });
 
 test("preview, draft and final letter send the same explicit template to the server", async () => {
   const calls = [];
   const ctx = { window: { MAHNUNG: { vorlageByKey: { m2: { dunning_type: "M2", serienbrief_vorlage: "Standard" } } } },
+    fetch: async (url, opts) => {
+      assert.match(url, /\.render_dunning_preview_pdf$/);
+      calls.push({ args: JSON.parse(opts.body) });
+      return { ok: true, json: async () => ({ message: {} }) };
+    },
     frappe: { call: async (req) => { calls.push(req); return {message:{}}; } } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "mahn-action-handlers.js"), "utf8"), ctx);
   const actions = ctx.window.MAHN_ACTIONS;
@@ -140,6 +153,7 @@ test("preview, draft and final letter send the same explicit template to the ser
   for (const {args} of calls) {
     assert.equal(args.serienbrief_vorlage, "Staffelmiete");
     assert.equal(args.dunning_type, "M2");
+    assert.equal(args.serienbrief_werte.some((row) => row.variable === "kontonummer"), false);
   }
   assert.deepEqual(calls.slice(1).map((call) => call.args.finalize), [0,1]);
 

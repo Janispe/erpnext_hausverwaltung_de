@@ -113,7 +113,10 @@ class TestDunningLetterEvidence(unittest.TestCase):
 			variablen_werte='{"kontonummer": {"value": "TEMPLATE-IBAN"}}',
 		)
 		stage = frappe._dict(name="stage", hv_serienbrief_vorlage="letter", dunning_fee=0, rate_of_interest=0)
-		for stage_variables, expected in (([], "TEMPLATE-IBAN"), ([{"variable": "kontonummer", "wert": "STAGE-IBAN"}], "STAGE-IBAN")):
+		for stage_variables, expected, stage_expected in (
+			([], "TEMPLATE-IBAN", "SENDER-IBAN"),
+			([{"variable": "kontonummer", "wert": "STAGE-IBAN"}], "STAGE-IBAN", "STAGE-IBAN"),
+		):
 			with (
 				self.subTest(stage_variables=stage_variables),
 				patch.object(frappe, "get_meta", return_value=MagicMock()),
@@ -126,6 +129,8 @@ class TestDunningLetterEvidence(unittest.TestCase):
 				[loaded] = mahnung_workflow._load_vorlagen()
 				defaults = {variable["name"]: variable["default"] for variable in loaded["variablen"]}
 				self.assertEqual(defaults["kontonummer"], expected)
+				stage_defaults = {variable["name"]: variable["default"] for variable in loaded["stufen_variablen"]}
+				self.assertEqual(stage_defaults["kontonummer"], stage_expected)
 
 	def test_reduced_balance_requires_an_active_matching_payment_allocation(self):
 		invoices = [
@@ -322,9 +327,10 @@ class TestSerienbriefVariableAssignments(unittest.TestCase):
 
 class TestCaseSpecificDunningLetters(unittest.TestCase):
 	def test_lists_readable_dunning_letters_with_scalar_defaults_and_assignments(self):
-		template = frappe._dict(variablen_werte='{"Frist": {"value": 0}}', variables=[
+		template = frappe._dict(variablen_werte='{"Frist": {"value": 0}, "kontonummer": {"path": "objekt.bank.iban"}}', variables=[
 			frappe._dict(variable="Frist", variable_type="Zahl"),
 			frappe._dict(variable="vertrag", variable_type="Doctype"),
+			frappe._dict(variable="kontonummer", variable_type="String"),
 		], variablenbelegungen=[])
 		with (
 			patch.object(frappe.db, "exists", return_value=True),
@@ -335,7 +341,9 @@ class TestCaseSpecificDunningLetters(unittest.TestCase):
 			letters = mahnung_workflow._load_briefvorlagen()
 		self.assertEqual(get_list.call_args.kwargs["filters"], {"haupt_verteil_objekt": "Dunning"})
 		self.assertEqual(letters[0]["name"], "Mietbrief")
-		self.assertEqual([(v["name"], v["default"]) for v in letters[0]["variablen"]], [("frist", 0)])
+		self.assertEqual([(v["name"], v["default"], v["has_path"]) for v in letters[0]["variablen"]], [
+			("frist", 0, False), ("kontonummer", None, True),
+		])
 
 	def test_explicit_letter_requires_permission_and_dunning_compatibility(self):
 		template = frappe._dict(haupt_verteil_objekt="Sales Invoice", check_permission=MagicMock())

@@ -72,10 +72,15 @@
 
   function stageWithLetter(stage, letter) {
     if (!letter || letter.name === stage.serienbrief_vorlage) return stage;
-    const base = (stage.variablen || []).filter((v) => ["frist_tage", "mahngebuehr", "kontonummer"].includes(v.name));
-    const variables = letter.variablen.map((v) => ({
-      ...v, default: v.default ?? stage.variablen?.find((item) => item.name === v.name)?.default ?? "",
-    }));
+    const stageVariables = stage.stufen_variablen || [];
+    const base = stageVariables.filter((v) => ["frist_tage", "mahngebuehr", "kontonummer"].includes(v.name));
+    const variables = letter.variablen.map((v) => {
+      const stageVariable = stageVariables.find((item) => item.name === v.name);
+      const defaultValue = v.has_path
+        ? (stageVariable?.configured ? stageVariable.default : null)
+        : (v.default ?? stageVariable?.default ?? "");
+      return { ...v, default: defaultValue };
+    });
     return {
       ...stage, serienbrief_vorlage: letter.name,
       variablen: [...base.filter((v) => !variables.some((item) => item.name === v.name)), ...variables],

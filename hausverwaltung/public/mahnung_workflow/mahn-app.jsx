@@ -138,7 +138,11 @@ function MahnApp() {
   const [letterName, setLetterName] = useStateApp(null);
   const letterChosen = letterName !== null;
   const letters = M.briefvorlagen || [];
-  const withLetter = (v, name) => window.MAHN_ADAPTER.stageWithLetter(v, letters.find((letter) => letter.name === name));
+  const withLetter = (v, name) => {
+    const base = v.custom && M.vorlagen.find((item) => item.dunning_type === v.dunning_type);
+    const stageWithDefaults = base ? { ...v, stufen_variablen: base.stufen_variablen } : v;
+    return window.MAHN_ADAPTER.stageWithLetter(stageWithDefaults, letters.find((letter) => letter.name === name));
+  };
   const vorlage = withLetter(stage, letterName);
   const letterOverride = letterName === null || (letterName === "" && !stage.custom) ? null : vorlage.serienbrief_vorlage;
 
@@ -181,13 +185,15 @@ function MahnApp() {
     const assignedValue = (variable) => (
       Object.prototype.hasOwnProperty.call(assignmentValues, variable.name)
         ? assignmentValues[variable.name]
-        : variable.default ?? ""
+        : variable.default
     );
     const kn = vars.find((x) => x.name === "kontonummer");
-    setKontonummer(kn ? assignedValue(kn) : M.absender.iban);
+    setKontonummer(kn ? (assignedValue(kn) ?? "") : M.absender.iban);
     const rest = {};
     vars.forEach((x) => {
-      if (!["frist_tage", "mahngebuehr", "kontonummer"].includes(x.name)) rest[x.name] = assignedValue(x);
+      if (["frist_tage", "mahngebuehr", "kontonummer"].includes(x.name)) return;
+      const value = assignedValue(x);
+      if (value != null || !x.has_path) rest[x.name] = value ?? "";
     });
     setVarValues(rest);
   };
@@ -803,6 +809,7 @@ function MahnApp() {
                           onChange={(e) => setVarVal(va.name, e.target.value)} />
                       ) : (
                         <input type="text" className="mh-input" value={getVarVal(va.name)} disabled={locked}
+                          placeholder={va.has_path ? "Wert aus der Briefvorlage" : undefined}
                           onChange={(e) => setVarVal(va.name, e.target.value)} />
                       )}
                     </FieldMH>
