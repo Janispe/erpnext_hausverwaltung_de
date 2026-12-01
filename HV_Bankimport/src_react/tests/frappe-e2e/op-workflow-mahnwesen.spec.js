@@ -1198,6 +1198,7 @@ writer = get_db(
     user=conf.db_user or conf.db_name, password=conf.db_password, cur_db_name=conf.db_name,
 )
 update_address = "UPDATE \`tabContact Email\` SET email_id = %s WHERE name = %s"
+snapshot_conflict = False
 try:
     assert writer.sql("SELECT CONNECTION_ID()") != frappe.db.sql("SELECT CONNECTION_ID()")
     writer.sql(update_address, ("hv113-snapshot-changed@example.invalid", email.name))
@@ -1205,9 +1206,20 @@ try:
     assert frappe.db.get_value("Contact Email", email.name, "email_id") == email.email_id
     smtp = MagicMock()
     smtp.has_extn.return_value = False
-    queue.send(smtp_server_instance=frappe._dict(session=smtp), force_send=True)
+    server = frappe._dict(session=smtp)
+    try:
+        queue.send(smtp_server_instance=server, force_send=True)
+    except frappe.QueryDeadlockError as error:
+        # MariaDB with snapshot isolation can reject a locking read of a changed row.
+        assert error.args[0].args[0] == 1020, error
+        smtp.sendmail.assert_not_called()
+        snapshot_conflict = True
+        frappe.db.rollback()
+        # A later scheduler attempt starts a fresh transaction.
+        queue.reload().send(smtp_server_instance=server, force_send=True)
     smtp.sendmail.assert_not_called()
-    assert queue.reload().status == "Error"
+    queue_status = queue.reload().status
+    assert queue_status == "Error"
     frappe.db.commit()
 finally:
     frappe.db.rollback()
@@ -1216,7 +1228,8 @@ finally:
     writer.close()
 retry_sending([queue.name])
 assert queue.reload().status == "Not Sent"
-print(json.dumps(True))`);
+print(json.dumps({"queueStatus": queue_status, "smtpCalls": smtp.sendmail.call_count,
+                  "snapshotConflict": snapshot_conflict}))`);
 }
 
 function changeDunningMailAddress(contact, address) {
@@ -1609,7 +1622,8 @@ frappe.db.commit()`);
 		expect(attachment.ok()).toBe(true);
 		const finalText = pdfText((await attachment.body()).toString("base64"));
 		expect(finalText).toBe(previewText);
-		expect(checkDunningMailWithOldSnapshot(final, partial.contact, confirmedAddress)).toBe(true);
+		const snapshot = checkDunningMailWithOldSnapshot(final, partial.contact, confirmedAddress);
+		expect(snapshot).toMatchObject({ queueStatus: "Error", smtpCalls: 0 });
 		const failed = processDunningMail(final.dunning, final.email_queue, true);
 		expect(failed).toMatchObject({ status: "Error", recipient: confirmedAddress });
 		await page.locator(".mh-sent-card").getByRole("button", { name: "Schließen" }).click();
@@ -1711,7 +1725,7 @@ print(json.dumps(queue.status == "Error" and queue.hv_dunning_dispatch == DUNNIN
 
 		await writeFile(testInfo.outputPath("vorlage-und-pdf.json"), JSON.stringify({
 			draft, draftVariables, final, finalText, mixedText, secondFinal, secondPreview,
-			smtpStatuses: [failed.status, sent.status, stopped.status], rejectedStaleRetry: true, rejectedStaleSnapshot: true, cancelled: true,
+			smtpStatuses: [failed.status, sent.status, stopped.status], rejectedStaleRetry: true, snapshot, cancelled: true,
 		}, null, 2));
 	} finally {
 		if (mail) cleanupDunningMail(mail, [final?.dunning, secondFinal?.dunning].filter(Boolean));
