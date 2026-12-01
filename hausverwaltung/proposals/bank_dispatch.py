@@ -99,6 +99,22 @@ def _deliver(job, url, secret):
 	return None, "Paperclip hat keinen eigenen Auftrag bestätigt."
 
 
+def _lock_current_job(name, import_name):
+	# Like parse_csv, lock the import before the dispatch. Keep both locks
+	# through the HTTP attempt so the checked rows cannot be replaced mid-send.
+	try:
+		doc = frappe.get_doc("Bankauszug Import", import_name, for_update=True)
+	except frappe.DoesNotExistError:
+		doc = None
+	job = frappe.get_doc(JOB, name, for_update=True)
+	if job.status != "Queued":
+		return None
+	if doc is None or not _matches(job, doc):
+		job.db_set("status", "Superseded")
+		return None
+	return job
+
+
 def _send(job):
 	url = frappe.conf.get("hv_bank_agent_webhook_url") or ""
 	secret = frappe.conf.get("hv_bank_agent_webhook_secret") or ""
@@ -123,8 +139,8 @@ def _send(job):
 			# retry must use the same provider deduplication scope.
 			job.db_set("trigger_digest", trigger_digest)
 			frappe.db.commit()
-			job = frappe.get_doc(JOB, job.name, for_update=True)
-			if job.status != "Queued":
+			job = _lock_current_job(job.name, job.import_name)
+			if not job:
 				return
 		issue_id, error = _deliver(job, url, secret)
 	job.db_set({
@@ -139,16 +155,12 @@ def deliver_jobs():
 	"""The scheduler can see only committed imports. Serialize attempts per job."""
 	if not enabled():
 		return
-	names = frappe.get_all(JOB, filters={"status": "Queued"}, pluck="name", order_by="creation asc", limit=20)
-	for name in names:
-		job = frappe.get_doc(JOB, name, for_update=True)
-		if job.status == "Queued":
-			if not frappe.db.exists("Bankauszug Import", job.import_name):
-				job.db_set("status", "Superseded")
-			elif _matches(job, frappe.get_doc("Bankauszug Import", job.import_name)):
-				_send(job)
-			else:
-				job.db_set("status", "Superseded")
+	queued = frappe.get_all(JOB, filters={"status": "Queued"}, fields=["name", "import_name"],
+		order_by="creation asc", limit=20)
+	for candidate in queued:
+		job = _lock_current_job(candidate.name, candidate.import_name)
+		if job:
+			_send(job)
 		frappe.db.commit()
 
 

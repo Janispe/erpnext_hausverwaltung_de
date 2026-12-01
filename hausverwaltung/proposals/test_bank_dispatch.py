@@ -39,6 +39,47 @@ def _connection(site, sites_path, config):
 
 
 class TestBankDispatch(unittest.TestCase):
+	def test_dispatch_skips_import_replaced_after_binding_trigger(self):
+		if not frappe.conf.get("hv_disposable_test_site"):
+			self.skipTest("Requires a disposable site")
+		bank = fixtures.ensure_bankimport_bank_account()
+		changed_file = self._file(CSV.replace("17,00", "18,00"))
+		name = frappe.get_doc({
+			"doctype": "Bankauszug Import", "bank_account": bank["bank_account"],
+			"csv_file": self._file(CSV),
+		}).insert().name
+		with patch.dict(frappe.conf, self._config("bank-dispatch-race@example.invalid")):
+			parse_csv(name)
+			old_job = dispatch.status(name)["name"]
+			frappe.db.commit()
+			commit = frappe.db.commit
+			new_jobs = []
+
+			def replace_import_after_first_commit():
+				commit()
+				if not new_jobs:
+					self.assertTrue(frappe.db.get_value(dispatch.JOB, old_job, "trigger_digest"))
+					frappe.db.set_value("Bankauszug Import", name, "csv_file", changed_file)
+					parse_csv(name)
+					new_jobs.append(dispatch.status(name)["name"])
+					commit()
+
+			with patch.object(frappe.db, "commit", side_effect=replace_import_after_first_commit), \
+					patch.object(dispatch.requests, "post", return_value=Mock(status_code=401)) as post:
+				dispatch.deliver_jobs()
+				post.assert_not_called()
+			self.assertEqual(frappe.db.get_value(dispatch.JOB, old_job, ["status", "attempts"]), ("Superseded", 0))
+			[new_job] = new_jobs
+			self.assertNotEqual(old_job, new_job)
+			self.assertEqual(dispatch.status(name)["status"], "Queued")
+
+			issue_id = str(uuid4())
+			response = Mock(status_code=202, json=lambda: {"status": "issue_created", "linkedIssueId": issue_id})
+			with patch.object(dispatch.requests, "post", return_value=response) as post:
+				dispatch.deliver_jobs()
+				post.assert_called_once()
+				self.assertEqual(post.call_args.kwargs["headers"]["Idempotency-Key"], new_job)
+			self.assertEqual(dispatch.status(name)["issue_id"], issue_id)
 	def test_two_imports_keep_separate_assignments_and_proposal_packages(self):
 		if not frappe.conf.get("hv_disposable_test_site"):
 			self.skipTest("Requires a disposable site")
@@ -56,13 +97,7 @@ class TestBankDispatch(unittest.TestCase):
 		]:
 			if target:
 				frappe.share.add(doctype, target, user=agent, read=1)
-		config = {
-			"hv_bank_proposals_enabled": True, "hv_bank_agent_dispatch_enabled": True,
-			"hv_bank_agent_user": agent,
-			"hv_bank_agent_webhook_url": "https://paperclip.invalid/api/routine-triggers/public/dev-bank/fire",
-			"hv_bank_agent_webhook_secret": "synthetic-hmac-secret",
-		}
-		with patch.dict(frappe.conf, config):
+		with patch.dict(frappe.conf, self._config(agent)):
 			imports = []
 			for reference in ("PAIR-A", "PAIR-B"):
 				name = frappe.get_doc({
@@ -142,12 +177,7 @@ class TestBankDispatch(unittest.TestCase):
 		frappe.db.commit()
 
 		site, sites_path = frappe.local.site, frappe.local.sites_path
-		config = {
-			"hv_bank_proposals_enabled": True, "hv_bank_agent_dispatch_enabled": False,
-			"hv_bank_agent_user": agent,
-			"hv_bank_agent_webhook_url": "https://paperclip.invalid/api/routine-triggers/public/dev-bank/fire",
-			"hv_bank_agent_webhook_secret": "synthetic-hmac-secret",
-		}
+		config = self._config(agent) | {"hv_bank_agent_dispatch_enabled": False}
 
 		def jobs():
 			return frappe.get_all(dispatch.JOB, filters={"import_name": name}, pluck="name")
@@ -332,6 +362,15 @@ class TestBankDispatch(unittest.TestCase):
 			with patch.object(dispatch.requests, "post") as post:
 				dispatch.deliver_jobs()
 				post.assert_not_called()
+
+	@staticmethod
+	def _config(agent):
+		return {
+			"hv_bank_proposals_enabled": True, "hv_bank_agent_dispatch_enabled": True,
+			"hv_bank_agent_user": agent,
+			"hv_bank_agent_webhook_url": "https://paperclip.invalid/api/routine-triggers/public/dev-bank/fire",
+			"hv_bank_agent_webhook_secret": "synthetic-hmac-secret",
+		}
 
 	@staticmethod
 	@contextmanager

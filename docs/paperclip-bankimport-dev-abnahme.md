@@ -39,6 +39,16 @@ Belege an. Die zweite Zeile jedes Imports soll keine passende Referenz oder
 andere ausreichende Evidenz haben. Verwende für jeden Durchlauf eigene
 synthetische Referenzen.
 
+Prüfe vor dem Upload auf dem isolierten Testkonto für jede Zeile, dass
+kein vorhandener Bankumsatz erkannt werden kann. Gleiche die CSV-Werte mit
+den vorhandenen Banktransaktionen ab, insbesondere Referenz, Datum, Betrag
+und Richtung. Lass IBAN und Auftraggeber leer und prüfe den Verwendungszweck
+gegen die aktiven Party- und Buchungsregeln. Verwende nur Zeilen ohne Treffer.
+Die synthetische Belegreferenz muss bei der FAC-Recherche auffindbar sein.
+Ein Party-Treffer kann schon beim Parsen eine Banktransaktion anlegen und
+einen Beleg buchen. Falls die Voraussetzungen auf dem Testkonto fehlen,
+bereite geeignete synthetische Daten vor, bevor du den Import startest.
+
 `bank-abnahme-a.csv`
 
 ```csv
@@ -56,9 +66,12 @@ Buchungstag;Betrag;Verwendungszweck
 ```
 
 1. Lade pro Datensatz eine CSV privat hoch, speichere und wähle jeweils
-   **Aktionen → CSV parsen**. Parse B, während A noch aktiv ist oder bevor
-   der Scheduler A verarbeitet. Der reguläre Scheduler übernimmt die
-   Zustellung nach dem Commit.
+   **Aktionen → CSV parsen**. Prüfe unmittelbar nach jedem Parsen, dass beide
+   Zeilen ohne Party-Zuordnung, Banktransaktion und Buchungsbeleg vorliegen.
+   In der Parse-Antwort muss `message.auto_create.attempted` den Wert `0` haben.
+   Brich bei einer unzutreffenden Voraussetzung den Prüflauf ab. Parse B,
+   während A noch aktiv ist oder bevor der Scheduler A verarbeitet. Der
+   reguläre Scheduler übernimmt die Zustellung nach dem Commit.
 2. Notiere je Import unter **Aktionen → Bankagent-Auftrag** die
    Paperclip-Auftrags-ID und die Zahl der Zustellversuche. Die Dispatch-ID
    steht im Feld `message.name` der angemeldeten GET-Abfrage
