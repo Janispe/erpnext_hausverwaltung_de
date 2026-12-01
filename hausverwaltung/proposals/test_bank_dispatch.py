@@ -19,6 +19,7 @@ from hausverwaltung.hausverwaltung.doctype.bankauszug_import.bankauszug_import i
 from hausverwaltung.hausverwaltung.page.bankimport_v2.bankimport_v2 import get_overview
 from hausverwaltung.proposals import bank_action, bank_dispatch as dispatch, bank_packages
 from hausverwaltung.proposals import frappe_service
+from hausverwaltung.proposals.frappe_guards import service_scope
 
 HEADER = "Buchungstag;Betrag;Verwendungszweck\n"
 CSV = HEADER + "03.04.2026;100,00;Eindeutige Referenz TEST-4711\n04.04.2026;17,00;Offene Zuordnung\n"
@@ -195,7 +196,8 @@ class TestBankDispatch(unittest.TestCase):
 			self.assertEqual(overview["import"]["ki"]["counts"]["none"], 1)
 			self.assertFalse(any(row["paymentDocument"] for row in overview["rows"]))
 
-			bank_packages.record_request(package, rows[1].name, "Bitte auf Journalbuchung prüfen.")
+			with service_scope():
+				bank_packages.record_request(package, rows[1].name, "Bitte auf Journalbuchung prüfen.")
 			frappe.db.commit()
 			first_step = overview["rows"][0]["ki"]["steps"][0]
 			binding = {"id": first_step["proposal"], "revision": first_step["revision"], "hash": first_step["hash"]}
