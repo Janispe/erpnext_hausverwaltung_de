@@ -39,6 +39,83 @@ def _connection(site, sites_path, config):
 
 
 class TestBankDispatch(unittest.TestCase):
+	def test_two_imports_keep_separate_assignments_and_proposal_packages(self):
+		if not frappe.conf.get("hv_disposable_test_site"):
+			self.skipTest("Requires a disposable site")
+		bank = fixtures.ensure_bankimport_bank_account()
+		account = fixtures._ensure_income_account(bank["company"])
+		agent = f"bank-pair-{uuid4().hex[:10]}@example.invalid"
+		frappe.get_doc({
+			"doctype": "User", "email": agent, "first_name": "Bankagent", "send_welcome_email": 0,
+			"roles": [{"role": "HV Proposal Agent"}],
+		}).insert()
+		for doctype, target in [
+			("Bank Account", bank["bank_account"]), ("Account", account),
+			("Account", frappe.db.get_value("Bank Account", bank["bank_account"], "account")),
+			("Cost Center", frappe.db.get_value("Company", bank["company"], "cost_center")),
+		]:
+			if target:
+				frappe.share.add(doctype, target, user=agent, read=1)
+		config = {
+			"hv_bank_proposals_enabled": True, "hv_bank_agent_dispatch_enabled": True,
+			"hv_bank_agent_user": agent,
+			"hv_bank_agent_webhook_url": "https://paperclip.invalid/api/routine-triggers/public/dev-bank/fire",
+			"hv_bank_agent_webhook_secret": "synthetic-hmac-secret",
+		}
+		with patch.dict(frappe.conf, config):
+			imports = []
+			for reference in ("PAIR-A", "PAIR-B"):
+				name = frappe.get_doc({
+					"doctype": "Bankauszug Import", "bank_account": bank["bank_account"],
+					"csv_file": self._file(CSV.replace("TEST-4711", reference)),
+				}).insert().name
+				frappe.share.add("Bankauszug Import", name, user=agent, read=1)
+				self.assertEqual(parse_csv(name)["count"], 2)
+				frappe.db.commit()
+				imports.append(name)
+			jobs = [dispatch.status(name)["name"] for name in imports]
+			self.assertNotEqual(*jobs)
+			assignments = dict(zip(jobs, imports, strict=True))
+			issues = {job: str(uuid4()) for job in jobs}
+
+			def simulate_paperclip(url, *, data, headers, **options):
+				job = headers["Idempotency-Key"]
+				self.assertEqual(json.loads(data)["variables"], {"import_name": assignments[job], "dispatch_id": job})
+				return Mock(status_code=202, json=lambda: {"status": "issue_created", "linkedIssueId": issues[job]})
+
+			with patch.object(dispatch.requests, "post", side_effect=simulate_paperclip) as post:
+				dispatch.deliver_jobs()
+				dispatch.deliver_jobs()
+				self.assertEqual(post.call_count, 2)
+			self.assertEqual([dispatch.status(name)["issue_id"] for name in imports], [issues[job] for job in jobs])
+
+			with self._agent(agent):
+				with self.assertRaisesRegex(frappe.ValidationError, "anderen Zeilenstand"):
+					dispatch.assignment(imports[0], jobs[1])
+				for job, name in assignments.items():
+					assignment = dispatch.assignment(name, job)
+					matched, unclear = frappe.get_doc("Bankauszug Import", name).rows
+					lanes = [{"row": matched.name, "steps": [{
+						"action": "hv.bankimport.journal_entry/v1",
+						"payload": {"import_name": name, "row": matched.name,
+							"fingerprint": bank_action.fingerprint(matched), "parameters": {"account": account}},
+						"metadata": {"title": "Eindeutige Referenz", "summary": "Synthetischer Prüffall",
+							"rationale": "Die Referenz entspricht dem synthetischen Testfall.",
+							"confidence": {"level": "hoch"}, "lane": {"key": matched.name, "label": "Eindeutige Zeile"}},
+					}]}, {"row": unclear.name, "note": "Kein eindeutiger Beleg gefunden."}]
+					bank_packages.publish(name, assignment["package"], lanes, snapshot=assignment["snapshot"])
+					frappe.db.commit()
+
+			packages = {item["package"]: item["reference"]["name"]
+				for item in frappe_service.list_packages(kind="booking", agent=agent)}
+			self.assertEqual(packages, {dispatch.PACKAGE_PREFIX + job: name for job, name in assignments.items()})
+			for job, name in assignments.items():
+				overview = get_overview(name)
+				self.assertEqual(overview["import"]["ki"]["package"], dispatch.PACKAGE_PREFIX + job)
+				self.assertEqual(overview["rows"][0]["ki"]["status"], "Pending")
+				self.assertEqual(overview["import"]["ki"]["counts"]["none"], 1)
+				self.assertFalse(any(row["paymentDocument"] for row in overview["rows"]))
+
 	def test_import_to_review_with_lost_delivery_result(self):
 		if not frappe.conf.get("hv_disposable_test_site"):
 			self.skipTest("Requires a disposable site and separate database connections")

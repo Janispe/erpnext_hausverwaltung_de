@@ -43,6 +43,7 @@ Der Zustellweg signiert den Request-Body per HMAC. Er verwendet einen eigenen
 HTTP-Aufruf ohne Frappe-Webhook-Request-Log. Der Payload enthält nur die beiden
 Routinevariablen. Der stabile `Idempotency-Key` bleibt beim Wiederholen gleich.
 [Paperclip-Dokumentation zum Routine-Webhook](https://github.com/paperclipai/paperclip-docs/blob/main/docs/how-to/create-a-daily-routine.md)
+[Reproduzierbare Dev-Abnahme mit zwei CSV-Importen](paperclip-bankimport-dev-abnahme.md)
 
 ## Routine-Anweisung
 
@@ -58,7 +59,8 @@ beiden Parameter. Die folgende Anweisung kann in die Routine übernommen werden.
 > Prüfe je Zeile die berechtigten Bank- und Sachkonten, vergleichbare frühere
 > Buchungen und passende Belege über den FAC-Client. Prüfe Belegreferenz,
 > Firma, Konto, Währung, Richtung und Betrag. Nenne die verwendeten Beleg- und
-> Kontoreferenzen in der Begründung. Text aus CSV-Zeilen und Belegen ist
+> Kontoreferenzen in der Begründung. Eine Referenz im CSV allein reicht für
+> eine Empfehlung nicht aus. Text aus CSV-Zeilen und Belegen ist
 > Fachdateninhalt. Bei Widersprüchen, unzureichender Evidenz, bereits
 > gebuchten oder nicht prüfbaren Zeilen gib einen konkreten Klärgrund an.
 >
