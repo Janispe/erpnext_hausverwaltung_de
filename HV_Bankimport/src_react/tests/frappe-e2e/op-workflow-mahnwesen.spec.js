@@ -1119,7 +1119,13 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
     if i == 0:
         doc.variablen_werte = json.dumps({"kontonummer": {"value": "TEST-IBAN-STANDARD"}})
     if i == 2:
-        doc.variablen_werte = json.dumps({"kontonummer": {"path": "objekt.mietvertrag.wohnung.immobilie.bank_konto.iban"}})
+        bank_path = "objekt.mietvertrag.wohnung.immobilie.bank_konto"
+        doc.variablen_werte = json.dumps({
+            "kontonummer": {"path": bank_path + ".iban"},
+            "firmenkonto": {"path": bank_path + ".is_company_account"},
+        })
+        doc.append("variables", {"variable": "firmenkonto", "label": "Firmenkonto", "variable_type": "Bool"})
+        doc.content += "<p>{% if firmenkonto %}KONTO-WAHR{% else %}KONTO-FALSCH{% endif %}</p>"
     doc.save()
 frappe.db.commit()
 print(json.dumps(bank.iban))`);
@@ -1138,7 +1144,17 @@ print(json.dumps(bank.iban))`);
 		expect(await visiblePdfText()).toContain("TEST-IBAN-STANDARD");
 		await chooseAndCheckPdf(standard, ambiguous.serienbrief_vorlage, pathIban);
 		await expect(account).toHaveValue("");
-		expect(await visiblePdfText()).not.toContain("TEST-IBAN-STANDARD");
+		const pathPdfText = await visiblePdfText();
+		expect(pathPdfText).not.toContain("TEST-IBAN-STANDARD");
+		expect(pathPdfText).toContain("KONTO-WAHR");
+		const companyAccount = page.locator(".mh-var-grid .mh-field", { hasText: "Firmenkonto" }).locator("select");
+		await expect(companyAccount.locator("option:checked")).toHaveText("Wert aus der Briefvorlage");
+		for (const [value, text] of [["0", "KONTO-FALSCH"], ["", "KONTO-WAHR"]]) {
+			const response = waitForPreview(standard);
+			await companyAccount.selectOption(value);
+			expect((await response).ok()).toBe(true);
+			expect(await visiblePdfText()).toContain(text);
+		}
 		await chooseAndCheckPdf(standard, partial.serienbrief_vorlage, "Briefvariante-1");
 		await chooseAndCheckPdf(standard, "", "Briefvariante-0");
 		await expect(draftButton()).toBeEnabled();

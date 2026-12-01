@@ -217,11 +217,16 @@ function MahnApp() {
     : name === "mahngebuehr" ? String(gebuehr)
     : name === "kontonummer" ? kontonummer
     : (varValues[name] ?? "");
-  const setVarVal = (name, raw) => {
+  const setVarVal = ({ name, has_path }, raw) => {
     if (name === "frist_tage") setFristTage(parseInt(raw, 10) || 0);
     else if (name === "mahngebuehr") setGebuehr(parseGeld(raw));
     else if (name === "kontonummer") setKontonummer(raw);
-    else setVarValues((m) => ({ ...m, [name]: raw }));
+    else setVarValues((values) => {
+      const next = { ...values };
+      if (has_path && raw === "") delete next[name];
+      else next[name] = raw;
+      return next;
+    });
   };
   const boolVarValue = (name) =>
     ["1", "true", "yes", "ja", "wahr"].includes(String(getVarVal(name)).toLowerCase());
@@ -792,25 +797,27 @@ function MahnApp() {
                     <FieldMH key={va.name} label={va.label || va.name} hint={va.desc}
                       full={va.type === "Text"}>
                       {va.type === "Bool" ? (
-                        <select className="mh-input" value={boolVarValue(va.name) ? "1" : "0"}
-                          disabled={locked} onChange={(e) => setVarVal(va.name, e.target.value)}>
+                        <select className="mh-input"
+                          value={va.has_path && varValues[va.name] == null ? "" : (boolVarValue(va.name) ? "1" : "0")}
+                          disabled={locked} onChange={(e) => setVarVal(va, e.target.value)}>
+                          {va.has_path && <option value="">Wert aus der Briefvorlage</option>}
                           <option value="1">Wahr</option>
                           <option value="0">Falsch</option>
                         </select>
                       ) : va.type === "Datum" ? (
                         <input type="date" className="mh-input" value={getVarVal(va.name)} disabled={locked}
-                          onChange={(e) => setVarVal(va.name, e.target.value)} />
+                          onChange={(e) => setVarVal(va, e.target.value)} />
                       ) : va.type === "Zahl" ? (
                         <input type="number" step="1" min="0" className="mh-input" value={getVarVal(va.name)} disabled={locked}
-                          onChange={(e) => setVarVal(va.name, e.target.value)} />
+                          onChange={(e) => setVarVal(va, e.target.value)} />
                       ) : va.type === "Text" ? (
                         <textarea rows="2" className="mh-input mh-variable-textarea"
                           value={getVarVal(va.name)} disabled={locked}
-                          onChange={(e) => setVarVal(va.name, e.target.value)} />
+                          onChange={(e) => setVarVal(va, e.target.value)} />
                       ) : (
                         <input type="text" className="mh-input" value={getVarVal(va.name)} disabled={locked}
                           placeholder={va.has_path ? "Wert aus der Briefvorlage" : undefined}
-                          onChange={(e) => setVarVal(va.name, e.target.value)} />
+                          onChange={(e) => setVarVal(va, e.target.value)} />
                       )}
                     </FieldMH>
                   ))}
