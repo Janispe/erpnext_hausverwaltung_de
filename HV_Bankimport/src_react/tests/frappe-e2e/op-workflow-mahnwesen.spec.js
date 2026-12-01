@@ -1292,7 +1292,7 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
     doc = frappe.get_doc("Serienbrief Vorlage", template)
     doc.content = (
         "<p>Briefvariante-" + str(i) + " {{ ansprechpartner }} {{ kontonummer }}</p>"
-        "<p>Vertragskunde {{ objekt.customer.customer_name }}</p>"
+        "<p>Vertragskunde {{ objekt.customer.name }} {{ objekt.customer.customer_name }}</p>"
         "{% for posten in objekt.overdue_payments %}"
         "<p>Wohnung {{ posten.sales_invoice.wohnung.name }} Beleg {{ posten.sales_invoice.name }}</p>"
         "{% endfor %}"
@@ -1304,7 +1304,13 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
     if i == 0:
         doc.variablen_werte = json.dumps({"kontonummer": {"value": "TEST-IBAN-STANDARD"}})
     if i == 2:
-        doc.variablen_werte = json.dumps({"kontonummer": {"path": "objekt.mietvertrag.wohnung.immobilie.bank_konto.iban"}})
+        bank_path = "objekt.mietvertrag.wohnung.immobilie.bank_konto"
+        doc.variablen_werte = json.dumps({
+            "kontonummer": {"path": bank_path + ".iban"},
+            "firmenkonto": {"path": bank_path + ".is_company_account"},
+        })
+        doc.append("variables", {"variable": "firmenkonto", "label": "Firmenkonto", "variable_type": "Bool"})
+        doc.content += "<p>{% if firmenkonto %}KONTO-WAHR{% else %}KONTO-FALSCH{% endif %}</p>"
     doc.save()
 frappe.db.commit()
 print(json.dumps(bank.iban))`);
@@ -1353,7 +1359,7 @@ print(json.dumps(names))`);
 		await expect(recommendation()).toHaveCount(0);
 		await expect(letter()).toHaveValue(partial.serienbrief_vorlage);
 		const mixedText = await visiblePdfText();
-		expect(mixedText).toContain(`Vertragskunde ${ambiguous.customer_name}`);
+		expect(mixedText).toContain(`Vertragskunde ${ambiguous.customer} `);
 		expect(mixedText).toContain(settlement);
 		expect(mixedText).toContain(ambiguous.sales_invoice);
 
@@ -1379,7 +1385,17 @@ print(json.dumps(names))`);
 		expect(await visiblePdfText()).toContain("TEST-IBAN-STANDARD");
 		await chooseAndCheckPdf(standard, ambiguous.serienbrief_vorlage, pathIban);
 		await expect(account).toHaveValue("");
-		expect(await visiblePdfText()).not.toContain("TEST-IBAN-STANDARD");
+		const pathPdfText = await visiblePdfText();
+		expect(pathPdfText).not.toContain("TEST-IBAN-STANDARD");
+		expect(pathPdfText).toContain("KONTO-WAHR");
+		const companyAccount = page.locator(".mh-var-grid .mh-field", { hasText: "Firmenkonto" }).locator("select");
+		await expect(companyAccount.locator("option:checked")).toHaveText("Wert aus der Briefvorlage");
+		for (const [value, text] of [["0", "KONTO-FALSCH"], ["", "KONTO-WAHR"]]) {
+			const response = waitForPreview(standard);
+			await companyAccount.selectOption(value);
+			expect((await response).ok()).toBe(true);
+			expect(await visiblePdfText()).toContain(text);
+		}
 		await chooseAndCheckPdf(standard, partial.serienbrief_vorlage, "Briefvariante-1");
 		await chooseAndCheckPdf(standard, "", "Briefvariante-0");
 		await expect(draftButton()).toBeEnabled();
@@ -1481,7 +1497,7 @@ print(json.dumps(names))`);
 		const preview = previewBody.message;
 		const previewText = pdfText(preview.pdf_base64);
 		expect(previewText).toContain("Briefvariante-0 HV104-Fallwert TEST-IBAN-STANDARD");
-		expect(previewText).toContain(`Vertragskunde ${partial.customer_name}`);
+		expect(previewText).toContain(`Vertragskunde ${partial.customer} `);
 		expect(previewText).toContain(`Wohnung ${partial.wohnung} Beleg ${partial.sales_invoice}`);
 		expect(readDunningInvariant(partial).leases).toEqual([
 			expect.objectContaining({ name: partial.mietvertrag, kunde: partial.customer, wohnung: partial.wohnung }),
@@ -1586,7 +1602,7 @@ frappe.db.commit()`);
 		await openInvoice(settlement);
 		await chooseAndCheckPdf({ sales_invoice: settlement }, partial.serienbrief_vorlage, "Briefvariante-1");
 		const secondPreview = await visiblePdfText();
-		expect(secondPreview).toContain(`Vertragskunde ${ambiguous.customer_name}`);
+		expect(secondPreview).toContain(`Vertragskunde ${ambiguous.customer} `);
 		expect(secondPreview).toContain(`Wohnung ${ambiguous.wohnung} Beleg ${settlement}`);
 		expect(readDunningInvariant(ambiguous).leases).toEqual([
 			expect.objectContaining({ name: ambiguous.mietvertrag, kunde: ambiguous.customer, wohnung: ambiguous.wohnung }),
