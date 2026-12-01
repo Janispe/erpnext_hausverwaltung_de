@@ -974,8 +974,10 @@ def _save_dunning_pdf(doc, pdf_content: bytes):
     return file_doc
 
 
-def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
-    contracts = frappe.get_all("Mietvertrag", filters={"kunde": customer}, fields=["name", "wohnung"], limit_page_length=2)
+def _customer_email_recipients(customer: str, *, for_update: bool = False) -> tuple[list[str], str | None]:
+    contracts = frappe.db.get_values(
+        "Mietvertrag", {"kunde": customer}, ["name", "wohnung"], as_dict=True, limit=2, for_update=for_update,
+    )
     if len(contracts) != 1:
         return [], _("Dem Debitor ist kein eindeutiger Mietvertrag zugeordnet.")
     contract = contracts[0]
@@ -987,29 +989,33 @@ def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
     ):
         return [], _("Für diesen Mahnfall sind keine E-Mail-Empfänger verfügbar.")
 
-    tenancy = frappe.get_doc("Mietvertrag", contract.name)
+    tenancy = frappe.get_doc("Mietvertrag", contract.name, for_update=for_update)
     tenancy.apply_fieldlevel_read_permissions()
     partners = {row.get("mieter") for row in tenancy.get("mieter") or [] if row.get("mieter")}
     links = {"link_doctype": "Customer", "parenttype": "Contact"}
-    linked_only = set(frappe.get_all(
-        "Dynamic Link", filters={**links, "link_name": customer}, pluck="parent",
+    linked_only = set(frappe.db.get_values(
+        "Dynamic Link", {**links, "link_name": customer}, "parent", pluck=True, for_update=for_update,
     )) - partners
     # A Customer link alone remains sufficient only when it is unambiguous.
     if linked_only:
-        shared = set(frappe.get_all("Dynamic Link", filters={
-            **links, "parent": ["in", sorted(linked_only)], "link_name": ["!=", customer],
-        }, pluck="parent"))
-        shared.update(frappe.get_all("Vertragspartner", filters={
-            "parenttype": "Mietvertrag", "parentfield": "mieter", "parent": ["!=", contract.name],
-            "mieter": ["in", sorted(linked_only)],
-        }, pluck="mieter"))
+        shared = set(frappe.db.get_values(
+            "Dynamic Link", {**links, "parent": ["in", sorted(linked_only)], "link_name": ["!=", customer]},
+            "parent", pluck=True, for_update=for_update,
+        ))
+        shared.update(frappe.db.get_values(
+            "Vertragspartner", {
+                "parenttype": "Mietvertrag", "parentfield": "mieter", "parent": ["!=", contract.name],
+                "mieter": ["in", sorted(linked_only)],
+            }, "mieter", pluck=True, for_update=for_update,
+        ))
         linked_only -= shared
 
     recipients = set()
-    for row in frappe.get_all(
-        "Contact", filters={"name": ["in", sorted(partners | linked_only)]}, fields=["name"], limit_page_length=0,
+    for name in frappe.db.get_values(
+        "Contact", {"name": ["in", sorted(partners | linked_only)]}, "name",
+        pluck=True, order_by="name", for_update=for_update,
     ):
-        contact = frappe.get_doc("Contact", row.name)
+        contact = frappe.get_doc("Contact", name, for_update=for_update)
         if not has_permission("Contact", "read", doc=contact, print_logs=False):
             continue
         contact.apply_fieldlevel_read_permissions()
@@ -1020,7 +1026,6 @@ def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
     if recipients:
         return sorted(recipients), None
     return [], _("Bei den lesbaren Kontakten des Vertragskunden fehlt eine gültige E-Mail-Adresse.")
-
 
 def _confirmed_email_recipients(customer: str, selected: str | list | None) -> list[str]:
     allowed, issue = _customer_email_recipients(customer)

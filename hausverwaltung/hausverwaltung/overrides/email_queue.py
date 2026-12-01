@@ -30,7 +30,9 @@ def _has_current_dunning_recipients(queue):
     ):
         return False
 
-    allowed, _issue = _customer_email_recipients(dunning.customer)
+    # The scheduler's batch SELECT may already have established a MariaDB snapshot.
+    # Locking reads also on the contract and contact rows see committed changes.
+    allowed, _issue = _customer_email_recipients(dunning.customer, for_update=True)
     return all(row.status == "Sent" or row.recipient in allowed for row in queue.recipients)
 
 

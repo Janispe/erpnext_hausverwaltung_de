@@ -1178,6 +1178,47 @@ print(json.dumps({
 }))`);
 }
 
+function checkDunningMailWithOldSnapshot(dispatch, contact, address) {
+	return benchPython(`import frappe, json
+from unittest.mock import MagicMock
+from frappe.database import get_db
+from frappe.email.doctype.email_queue.email_queue import retry_sending
+assert frappe.conf.hv_disposable_test_site
+frappe.db.rollback()
+frappe.db.sql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+queue = frappe.get_doc("Email Queue", ${JSON.stringify(dispatch.email_queue)})
+assert queue.reference_name == ${JSON.stringify(dispatch.dunning)}
+assert [row.recipient for row in queue.recipients] == [${JSON.stringify(address)}]
+assert queue.status == "Not Sent"
+email = frappe.get_doc("Contact", ${JSON.stringify(contact)}).email_ids[0]
+assert email.email_id == ${JSON.stringify(address)}
+conf = frappe.conf
+writer = get_db(
+    socket=conf.db_socket, host=conf.db_host, port=conf.db_port,
+    user=conf.db_user or conf.db_name, password=conf.db_password, cur_db_name=conf.db_name,
+)
+update_address = "UPDATE \`tabContact Email\` SET email_id = %s WHERE name = %s"
+try:
+    assert writer.sql("SELECT CONNECTION_ID()") != frappe.db.sql("SELECT CONNECTION_ID()")
+    writer.sql(update_address, ("hv113-snapshot-changed@example.invalid", email.name))
+    writer.commit()
+    assert frappe.db.get_value("Contact Email", email.name, "email_id") == email.email_id
+    smtp = MagicMock()
+    smtp.has_extn.return_value = False
+    queue.send(smtp_server_instance=frappe._dict(session=smtp), force_send=True)
+    smtp.sendmail.assert_not_called()
+    assert queue.reload().status == "Error"
+    frappe.db.commit()
+finally:
+    frappe.db.rollback()
+    writer.sql(update_address, (email.email_id, email.name))
+    writer.commit()
+    writer.close()
+retry_sending([queue.name])
+assert queue.reload().status == "Not Sent"
+print(json.dumps(True))`);
+}
+
 function changeDunningMailAddress(contact, address) {
 	benchPython(`import frappe
 assert frappe.conf.hv_disposable_test_site
@@ -1568,6 +1609,7 @@ frappe.db.commit()`);
 		expect(attachment.ok()).toBe(true);
 		const finalText = pdfText((await attachment.body()).toString("base64"));
 		expect(finalText).toBe(previewText);
+		expect(checkDunningMailWithOldSnapshot(final, partial.contact, confirmedAddress)).toBe(true);
 		const failed = processDunningMail(final.dunning, final.email_queue, true);
 		expect(failed).toMatchObject({ status: "Error", recipient: confirmedAddress });
 		await page.locator(".mh-sent-card").getByRole("button", { name: "Schließen" }).click();
@@ -1669,7 +1711,7 @@ print(json.dumps(queue.status == "Error" and queue.hv_dunning_dispatch == DUNNIN
 
 		await writeFile(testInfo.outputPath("vorlage-und-pdf.json"), JSON.stringify({
 			draft, draftVariables, final, finalText, mixedText, secondFinal, secondPreview,
-			smtpStatuses: [failed.status, sent.status, stopped.status], rejectedStaleRetry: true, cancelled: true,
+			smtpStatuses: [failed.status, sent.status, stopped.status], rejectedStaleRetry: true, rejectedStaleSnapshot: true, cancelled: true,
 		}, null, 2));
 	} finally {
 		if (mail) cleanupDunningMail(mail, [final?.dunning, secondFinal?.dunning].filter(Boolean));
