@@ -357,7 +357,7 @@ def _build_mieter(customer: str) -> dict | None:
     # recommendation, while creation evaluates the actually selected invoices.
     mahnstufe = max(dunning_counts.values(), default=0)
     empf_vorlage = recommendations[mahnstufe]
-    recipients, recipient_issue = _customer_email_recipients(customer)
+    recipients, recipient_issue = _customer_email_recipients(customer) if invoices else ([], None)
     return {
         "id": cust.name,
         "name": cust.customer_name,
@@ -731,43 +731,51 @@ def _save_dunning_pdf(doc, pdf_content: bytes):
 
 
 def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
-    contracts = frappe.get_all("Mietvertrag", filters={"kunde": customer}, pluck="name", limit_page_length=2)
+    contracts = frappe.get_all("Mietvertrag", filters={"kunde": customer}, fields=["name", "wohnung"], limit_page_length=2)
     if len(contracts) != 1:
         return [], _("Dem Debitor ist kein eindeutiger Mietvertrag zugeordnet.")
+    contract = contracts[0]
+    if not (
+        frappe.has_permission("Customer", "read", doc=customer, print_logs=False)
+        and frappe.has_permission("Mietvertrag", "read", doc=contract.name, print_logs=False)
+        and contract.wohnung
+        and frappe.has_permission("Wohnung", "read", doc=contract.wohnung, print_logs=False)
+    ):
+        return [], _("Für diesen Mahnfall sind keine E-Mail-Empfänger verfügbar.")
 
-    contacts = set(frappe.get_all(
-        "Vertragspartner", filters={"parent": contracts[0], "parenttype": "Mietvertrag", "parentfield": "mieter"},
-        pluck="mieter",
-    ))
+    tenancy = frappe.get_doc("Mietvertrag", contract.name)
+    tenancy.apply_fieldlevel_read_permissions()
+    partners = {row.get("mieter") for row in tenancy.get("mieter") or [] if row.get("mieter")}
     links = {"link_doctype": "Customer", "parenttype": "Contact"}
-    contacts.update(frappe.get_all("Dynamic Link", filters={**links, "link_name": customer}, pluck="parent"))
-    shared = set()
-    if contacts:
-        contact_names = sorted(contacts)
-        shared.update(frappe.get_all("Dynamic Link", filters={
-            **links, "parent": ["in", contact_names], "link_name": ["!=", customer],
+    linked_only = set(frappe.get_all(
+        "Dynamic Link", filters={**links, "link_name": customer}, pluck="parent",
+    )) - partners
+    # A Customer link alone remains sufficient only when it is unambiguous.
+    if linked_only:
+        shared = set(frappe.get_all("Dynamic Link", filters={
+            **links, "parent": ["in", sorted(linked_only)], "link_name": ["!=", customer],
         }, pluck="parent"))
         shared.update(frappe.get_all("Vertragspartner", filters={
-            "parenttype": "Mietvertrag", "parentfield": "mieter", "parent": ["!=", contracts[0]],
-            "mieter": ["in", contact_names],
+            "parenttype": "Mietvertrag", "parentfield": "mieter", "parent": ["!=", contract.name],
+            "mieter": ["in", sorted(linked_only)],
         }, pluck="mieter"))
+        linked_only -= shared
 
-    # Customer.email_id is a cached copy of the primary Contact address.
-    # Resolve from the actual source so that shared Contacts cannot re-enter here.
-    eligible = contacts - shared
-    values = frappe.get_all("Contact Email", filters={
-        "parent": ["in", sorted(eligible)], "parenttype": "Contact", "parentfield": "email_ids",
-    }, pluck="email_id") if eligible else []
     recipients = set()
-    for value in values:
-        address = (value or "").strip()
-        if address and validate_email_address(address) == address:
-            recipients.add(address)
+    for row in frappe.get_all(
+        "Contact", filters={"name": ["in", sorted(partners | linked_only)]}, fields=["name"], limit_page_length=0,
+    ):
+        contact = frappe.get_doc("Contact", row.name)
+        if not frappe.has_permission("Contact", "read", doc=contact, print_logs=False):
+            continue
+        contact.apply_fieldlevel_read_permissions()
+        for email in contact.get("email_ids") or []:
+            address = (email.get("email_id") or "").strip()
+            if address and validate_email_address(address) == address:
+                recipients.add(address)
     if recipients:
         return sorted(recipients), None
-    if shared:
-        return [], _("Keine gültige vertragsbezogene Adresse. Die gemeinsam verknüpften Kontakte sind mehreren Vertragskunden zugeordnet.")
-    return [], _("Bei den Kontakten des Vertragskunden fehlt eine gültige E-Mail-Adresse.")
+    return [], _("Bei den lesbaren Kontakten des Vertragskunden fehlt eine gültige E-Mail-Adresse.")
 
 
 def _confirmed_email_recipients(customer: str, selected: str | list | None) -> list[str]:
@@ -845,7 +853,6 @@ def _dispatch_details(doc) -> dict:
     dispatch = frappe.parse_json(doc.get("hv_dispatch") or "{}")
     queue = _dispatch_queue(doc, dispatch)
     status = _("Versandstatus unbekannt")
-    can_retry = False
     sent_to = sorted(row.recipient for row in queue.recipients if row.status == "Sent") if queue else []
     if queue:
         if sent_to and len(sent_to) == len(queue.recipients):
@@ -854,7 +861,6 @@ def _dispatch_details(doc) -> dict:
             status = _("E-Mail-Versand gestoppt")
         elif queue.status == "Error":
             status = _("E-Mail-Versand fehlgeschlagen")
-            can_retry = doc.docstatus == 1
         elif queue.status == "Partially Sent" or (queue.status == "Not Sent" and queue.retry and queue.error):
             status = _("E-Mail-Versandfehler – automatische Wiederholung")
         elif queue.status in {"Not Sent", "Sending"}:
@@ -871,13 +877,25 @@ def _dispatch_details(doc) -> dict:
                 sent_to = dispatch["recipients"]
             elif evidence.delivery_status in {"Error", "Expired", "Bounced", "Rejected"}:
                 status = _("E-Mail-Versand fehlgeschlagen")
+    selected = dispatch.get("recipients", [])
+    allowed = set()
+    if selected and all(
+        frappe.has_permission("Sales Invoice", "read", doc=row.sales_invoice, print_logs=False)
+        for row in doc.get("overdue_payments") or []
+    ):
+        allowed = set(_customer_email_recipients(doc.customer)[0])
+    pending = set(selected) - set(sent_to)
     return {
         "kanal": dispatch.get("kanal") or _("Unbekannt"),
         "status": status,
-        "email_recipients": dispatch.get("recipients", []),
-        "email_sent_to": sent_to,
+        "email_recipients": [address for address in selected if address in allowed],
+        "email_sent_to": [address for address in sent_to if address in allowed],
         "email_queue": queue.name if queue else None,
-        "can_retry_email": can_retry,
+        "can_retry_email": bool(
+            queue and queue.status == "Error" and queue.hv_dunning_dispatch != DUNNING_DISPATCH_CANCELLED
+            and doc.docstatus == 1 and pending and pending <= allowed
+            and frappe.has_permission("Dunning", "submit", doc=doc, print_logs=False)
+        ),
         "pdf": dispatch.get("pdf"),
     }
 
@@ -899,6 +917,7 @@ def _dispatch_document_links(doc, amount, dispatch) -> list[dict]:
 @frappe.whitelist(methods=["POST"])
 def retry_dunning_email(dunning: str) -> dict:
     doc = frappe.get_doc("Dunning", dunning, for_update=True)
+    doc.check_permission("read")
     doc.check_permission("submit")
     if doc.docstatus != 1:
         frappe.throw(_("Nur für eine gebuchte Mahnung kann der E-Mail-Versand wiederholt werden."))
@@ -909,6 +928,8 @@ def retry_dunning_email(dunning: str) -> dict:
     if queue.status == "Error":
         pending = [row.recipient for row in queue.recipients if row.status != "Sent"]
         if pending:
+            for row in doc.overdue_payments:
+                frappe.get_doc("Sales Invoice", row.sales_invoice).check_permission("read")
             _confirmed_email_recipients(doc.customer, pending)
             # Keep the original queue, including the per-recipient Sent markers used by Frappe.
             queue.update_status("Not Sent", retry=0, error=None)
