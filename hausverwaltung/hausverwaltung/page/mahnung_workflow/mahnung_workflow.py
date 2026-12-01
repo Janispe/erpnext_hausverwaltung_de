@@ -14,6 +14,7 @@ from math import isclose
 
 import frappe
 from frappe import _
+from frappe.permissions import has_permission
 from frappe.utils import add_days, cint, date_diff, flt, getdate, nowdate, validate_email_address
 
 from hausverwaltung.hausverwaltung.overrides.email_queue import (
@@ -937,10 +938,10 @@ def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
         return [], _("Dem Debitor ist kein eindeutiger Mietvertrag zugeordnet.")
     contract = contracts[0]
     if not (
-        frappe.has_permission("Customer", "read", doc=customer, print_logs=False)
-        and frappe.has_permission("Mietvertrag", "read", doc=contract.name, print_logs=False)
+        has_permission("Customer", "read", doc=customer, print_logs=False)
+        and has_permission("Mietvertrag", "read", doc=contract.name, print_logs=False)
         and contract.wohnung
-        and frappe.has_permission("Wohnung", "read", doc=contract.wohnung, print_logs=False)
+        and has_permission("Wohnung", "read", doc=contract.wohnung, print_logs=False)
     ):
         return [], _("Für diesen Mahnfall sind keine E-Mail-Empfänger verfügbar.")
 
@@ -967,7 +968,7 @@ def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
         "Contact", filters={"name": ["in", sorted(partners | linked_only)]}, fields=["name"], limit_page_length=0,
     ):
         contact = frappe.get_doc("Contact", row.name)
-        if not frappe.has_permission("Contact", "read", doc=contact, print_logs=False):
+        if not has_permission("Contact", "read", doc=contact, print_logs=False):
             continue
         contact.apply_fieldlevel_read_permissions()
         for email in contact.get("email_ids") or []:
@@ -1081,7 +1082,7 @@ def _dispatch_details(doc) -> dict:
     selected = dispatch.get("recipients", [])
     allowed = set()
     if selected and all(
-        frappe.has_permission("Sales Invoice", "read", doc=row.sales_invoice, print_logs=False)
+        has_permission("Sales Invoice", "read", doc=row.sales_invoice, print_logs=False)
         for row in doc.get("overdue_payments") or []
     ):
         allowed = set(_customer_email_recipients(doc.customer)[0])
@@ -1095,7 +1096,7 @@ def _dispatch_details(doc) -> dict:
         "can_retry_email": bool(
             queue and queue.status == "Error" and queue.hv_dunning_dispatch != DUNNING_DISPATCH_CANCELLED
             and doc.docstatus == 1 and pending and pending <= allowed
-            and frappe.has_permission("Dunning", "submit", doc=doc, print_logs=False)
+            and has_permission("Dunning", "submit", doc=doc, print_logs=False)
         ),
         "pdf": dispatch.get("pdf"),
     }
