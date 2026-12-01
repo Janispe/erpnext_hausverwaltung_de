@@ -135,6 +135,11 @@ function MahnApp() {
 
   const [mahndatum, setMahndatum] = useStateApp(M.TODAY);
   const [kanal, setKanal] = useStateApp("Brief");
+  const [emailRecipients, setEmailRecipients] = useStateApp([]);
+  const availableRecipients = mieter.email_recipients || [];
+  const confirmedRecipients = availableRecipients.filter((address) => emailRecipients.includes(address));
+  const wantsEmail = kanal.includes("E-Mail");
+  const missingRecipients = wantsEmail && !confirmedRecipients.length;
   const [selected, setSelected] = useStateApp(() => selectedPostenFor(mieter, true));
   const recommendation = useMemoApp(() => recommendationFor(mieter, selected), [mieter, selected]);
   const [invoiceRemarks, setInvoiceRemarks] = useStateApp(() => invoiceRemarksFor(mieter));
@@ -229,6 +234,7 @@ function MahnApp() {
     setBetreff(v.betreff); setEinleitung(v.einleitung); setSchluss(v.schluss);
     setGebuehr(v.gebuehr); setZinsenAktiv(v.zinsen);
     setMahndatum(M.TODAY); setKanal("Brief");
+    setEmailRecipients([]);
     initVariablen(v);
     setViewEntry(null);
   };
@@ -243,6 +249,7 @@ function MahnApp() {
     const days = Math.max(1, Math.round((new Date(entry.frist) - new Date(entry.datum)) / 86400000));
     setFristTage(days);
     setKanal(entry.kanal);
+    setEmailRecipients([]);
     setGebuehr(entry.gebuehr);
     setZinsenAktiv(entry.zinsBetrag > 0);
     setSelected(new Set(entry.belege.map((b) => b.beleg)));
@@ -386,6 +393,7 @@ function MahnApp() {
   const doSend = (options = {}) => submitOnce.current(async () => {
     if (posten.length === 0) { setToast("Bitte mindestens einen Posten auswählen."); return; }
     const finalize = options.finalize !== false;
+    if (finalize && missingRecipients) return;
 
     // Produktions-Bridge: existiert window.MAHN_ACTIONS (Frappe-Page), echte
     // Aktion auslösen; sonst lokaler Studio-Mock. (siehe mahn-action-handlers.js)
@@ -393,14 +401,19 @@ function MahnApp() {
       try {
         const r = await window.MAHN_ACTIONS.createDunning({
           party: mieter.id, vorlageKey, tpl_id: vorlage.tpl_id,
-          mahndatum, fristTage, kanal,
+          mahndatum, fristTage, kanal, emailRecipients: confirmedRecipients,
           belege: posten.map((p) => p.beleg),
           mahngebuehr: gebuehr, zinssatz, zinsenAktiv,
           kontonummer, variablen: varValues, invoiceRemarks: selectedInvoiceRemarks,
           summe, finalize,
         });
         const docs = r.docs || [{ id: r.dunning, desc: `Dunning-Doc · ${vorlage.label}`, amount: r.summe }];
-        setSent({ vorlage: vorlage.label, mieter: mieter.name, kanal, docs, summe: r.summe ?? summe, draft: !!r.draft, email_queue: r.email_queue });
+        setSent({ ...r, vorlage: vorlage.label, mieter: mieter.name, kanal, docs, summe: r.summe ?? summe });
+        if (!r.draft) {
+          mieter.historie = [...mieter.historie.filter((entry) => entry.beleg !== r.dunning), {
+            ...r, beleg: r.dunning, datum: mahndatum, stufe: vorlage.label, vorlageKey, frist, belege: posten,
+          }];
+        }
       } catch (e) {
         setToast("Fehler beim Erstellen: " + (e && e.message ? e.message : e));
       }
@@ -415,6 +428,26 @@ function MahnApp() {
     if (zinsenAktiv && zinsBetrag > 0) docs.push({ id: "ACC-JV-2026-00119", desc: "Journal Entry · Verzugszinsen", amount: zinsBetrag });
     docs.push({ id: "Mahnung.pdf", desc: `PDF-Anhang · ${kanal}`, amount: null });
     setSent({ vorlage: vorlage.label, mieter: mieter.name, kanal, docs, summe });
+  }, setSending);
+
+  const openHistory = async (entry) => {
+    try {
+      const detail = await window.MAHN_ACTIONS?.getDunningDetail(entry.beleg);
+      setPastDetail(detail || entry);
+    } catch (e) {
+      setToast("Versandstatus konnte nicht geladen werden: " + e.message);
+    }
+  };
+
+  const retryEmail = (entry) => submitOnce.current(async () => {
+    try {
+      const dispatch = await window.MAHN_ACTIONS.retryDunningEmail(entry.beleg);
+      mieter.historie = mieter.historie.map((item) => item.beleg === entry.beleg ? { ...item, ...dispatch } : item);
+      setPastDetail((current) => current?.beleg === entry.beleg ? { ...current, ...dispatch } : current);
+      setViewEntry((current) => current?.beleg === entry.beleg ? { ...current, ...dispatch } : current);
+    } catch (e) {
+      setToast("E-Mail konnte nicht erneut eingereiht werden: " + e.message);
+    }
   }, setSending);
 
   const cancelCurrentDunning = async () => {
@@ -474,7 +507,7 @@ function MahnApp() {
             onClick={() => window.MAHN_PREVIEW_PRINT ? window.MAHN_PREVIEW_PRINT() : window.print()}
           >Drucken</button>
           <button className="mk-btn" onClick={() => doSend({ finalize: false })} disabled={locked || sending}>Als Draft speichern</button>
-          <button className="mk-btn mk-btn-primary" onClick={() => doSend()} disabled={locked || sending}>
+          <button className="mk-btn mk-btn-primary" onClick={() => doSend()} disabled={locked || sending || missingRecipients}>
             {sending ? "Wird erstellt …" : kanal.includes("E-Mail") ? "Erstellen & E-Mail einreihen" : "Erstellen & PDF erzeugen"}
           </button>
         </div>
@@ -498,19 +531,19 @@ function MahnApp() {
               <div><span>Kundennr.</span>{mieter.id}</div>
               <div><span>Objekt</span>{mieter.objekt}</div>
               <div><span>Einheit</span>{mieter.einheit}</div>
-              <div><span>E-Mail</span>{mieter.email}</div>
+
             </div>
           </div>
           <div className="mh-tenant-hist">
             <div className="mh-tenant-hist-label">Mahnhistorie</div>
             {mieter.historie.length === 0 && <div className="mh-hist-empty">Noch keine Mahnung</div>}
             {mieter.historie.map((h, i) => (
-              <button type="button" className="mh-hist-item" key={i} onClick={() => setPastDetail(h)}
+              <button type="button" className="mh-hist-item" key={i} onClick={() => openHistory(h)}
                 title="Gebuchte Mahnung ansehen">
                 <span className="mh-hist-date">{fmtDate_mh(h.datum)}</span>
                 <span className="mh-hist-stufe">{h.stufe}</span>
                 <span className="mh-hist-go">ansehen →</span>
-                <span className="mh-hist-kanal">{h.beleg} · {h.kanal}</span>
+                <span className="mh-hist-kanal">{h.beleg} · {h.kanal} · {h.status}</span>
               </button>
             ))}
           </div>
@@ -519,10 +552,13 @@ function MahnApp() {
         {locked && (
           <div className="mh-locked-banner">
             <div className="mh-locked-banner-text">
-              <span className="mh-locked-badge">Gebucht</span>
+              <span className="mh-locked-badge">{viewEntry.status}</span>
               <span><strong>Mahnung <DocLinkMH doctype="Dunning" name={viewEntry.beleg} /></strong> · {viewEntry.stufe} vom {fmtDate_mh(viewEntry.datum)} — schreibgeschützt. Gebühr, Zinsen, Posten und Text sind festgeschrieben.</span>
             </div>
             <div className="mh-locked-banner-actions">
+              {viewEntry.can_retry_email && (
+                <button className="mk-btn" disabled={sending} onClick={() => retryEmail(viewEntry)}>E-Mail erneut einreihen</button>
+              )}
               <button className="mk-btn" onClick={cancelCurrentDunning}>Stornieren</button>
               <button className="mk-btn" onClick={() => { setViewEntry(null); setToast("Entsperrt — jetzt als neue Mahnung bearbeitbar"); }}>Als neue Mahnung bearbeiten</button>
               <button className="mk-btn mk-btn-primary" onClick={() => { setupFresh(mieter); window.scrollTo(0, 0); }}>Schließen</button>
@@ -606,6 +642,26 @@ function MahnApp() {
                   )}
                 </FieldMH>
               </div>
+              {locked && <DispatchRecipientsMH entry={viewEntry} />}
+              {!locked && wantsEmail && (
+                <fieldset className="mh-email-recipients">
+                  <legend>E-Mail-Empfänger für diese Mahnung</legend>
+                  {availableRecipients.map((address) => (
+                    <label className="mh-check-inline" key={address}>
+                      <input type="checkbox" checked={confirmedRecipients.includes(address)} disabled={sending}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setEmailRecipients((current) => checked
+                            ? [...current, address] : current.filter((value) => value !== address));
+                        }} />
+                      {address}
+                    </label>
+                  ))}
+                  {!availableRecipients.length && (
+                    <p className="mh-empty-hint">{mieter.email_recipient_issue || "Keine gültige E-Mail-Adresse verfügbar."}</p>
+                  )}
+                </fieldset>
+              )}
             </div>
 
             {/* 2 · Überfällige Posten */}
@@ -787,7 +843,7 @@ function MahnApp() {
               Ansicht schließen
             </button>
           ) : (
-            <button className="mk-btn mk-btn-primary mh-actionbar-cta" onClick={() => doSend()} disabled={sending}>
+            <button className="mk-btn mk-btn-primary mh-actionbar-cta" onClick={() => doSend()} disabled={sending || missingRecipients}>
               {sending ? "Wird erstellt …" : kanal.includes("E-Mail") ? `${vorlage.label} erstellen & E-Mail einreihen →` : `${vorlage.label} erstellen & PDF erzeugen →`}
             </button>
           )}
@@ -815,6 +871,8 @@ function MahnApp() {
           mieterName={mieter.name}
           onClose={() => setPastDetail(null)}
           onOpenFull={openInEditor}
+          onRetry={retryEmail}
+          retrying={sending}
           onReuse={(entry) => {
             applyVorlage(entry.vorlageKey);
             const valid = new Set(mieter.posten.map((p) => p.beleg));

@@ -166,16 +166,33 @@ function ToastMH({ message, onClose }) {
   return <div className="mh-toast">{message}</div>;
 }
 
+function DispatchRecipientsMH({ entry }) {
+  if (!entry.email_recipients?.length) return null;
+  const sentTo = entry.email_sent_to || [];
+  return (
+    <div className="mh-email-recipients">
+      <strong>Freigegebene E-Mail-Empfänger</strong>
+      <ul>
+        {entry.email_recipients.map((address) => (
+          <li key={address}>{address}{sentTo.includes(address) && " · versendet"}</li>
+        ))}
+      </ul>
+      {sentTo.length > 0 && <p>Der Mailserver hat den Versand angenommen. Der Empfang ist unbestätigt.</p>}
+    </div>
+  );
+}
+
 // ───────── Bestätigungs-Overlay nach „Versenden" ─────────
 function SentOverlayMH({ data, onClose }) {
   return (
     <div className="mh-sent-backdrop" onClick={onClose}>
       <div className="mh-sent-card" onClick={(e) => e.stopPropagation()}>
         <div className="mh-sent-check">✓</div>
-        <h3>{data.draft ? "Mahnung-Draft erstellt" : data.email_queue ? "Mahnung erstellt & E-Mail eingereiht" : "Mahnung erstellt"}</h3>
+        <h3>{data.draft ? "Mahnung-Draft erstellt" : data.status || "Mahnung erstellt"}</h3>
         <p className="mh-sent-sub">
           {data.vorlage} an {data.mieter} · {data.kanal}
         </p>
+        <DispatchRecipientsMH entry={data} />
         <div className="mh-sent-ledger">
           <div className="mh-sent-ledger-label">Erzeugte Dokumente</div>
           {data.docs.map((d, i) => (
@@ -201,7 +218,7 @@ function SentOverlayMH({ data, onClose }) {
 }
 
 // ───────── Detail einer bereits gebuchten Mahnung (read-only) ─────────
-function PastDunningOverlayMH({ entry, mieterName, onClose, onReuse, onOpenFull }) {
+function PastDunningOverlayMH({ entry, mieterName, onClose, onReuse, onOpenFull, onRetry, retrying }) {
   if (!entry) return null;
   return (
     <div className="mh-past-backdrop" onClick={onClose}>
@@ -221,6 +238,7 @@ function PastDunningOverlayMH({ entry, mieterName, onClose, onReuse, onOpenFull 
         </div>
 
         <div className="mh-past-body">
+          <DispatchRecipientsMH entry={entry} />
           <div className="mh-past-section-label">Gemahnte Posten</div>
           <table className="mh-past-table">
             <thead>
@@ -274,6 +292,9 @@ function PastDunningOverlayMH({ entry, mieterName, onClose, onReuse, onOpenFull 
         <div className="mh-past-foot">
           <span className="mh-past-foot-note">Bereits gebucht — schreibgeschützt.</span>
           <div className="mh-past-foot-actions">
+            {entry.can_retry_email && (
+              <button className="mk-btn" disabled={retrying} onClick={() => onRetry(entry)}>E-Mail erneut einreihen</button>
+            )}
             <button className="mk-btn" onClick={() => onReuse && onReuse(entry)}>Als Vorlage übernehmen</button>
             <button className="mk-btn" onClick={() => onOpenFull && onOpenFull(entry)}>Im Editor öffnen →</button>
             <button className="mk-btn mk-btn-primary" onClick={onClose}>Schließen</button>
@@ -287,6 +308,6 @@ function PastDunningOverlayMH({ entry, mieterName, onClose, onReuse, onOpenFull 
 Object.assign(window, {
   fmtEUR_mh, fmtNum_mh, fmtDate_mh, fmtDateLong_mh, addDays_mh, fillPlaceholders_mh,
   AgePillMH, StufeBadgeMH, FieldMH, SectionMH, PlatzhalterBarMH, AutoTextareaMH,
-  ToastMH, SentOverlayMH, PastDunningOverlayMH, PLATZHALTER,
+  ToastMH, SentOverlayMH, PastDunningOverlayMH, DispatchRecipientsMH, PLATZHALTER,
   docHref_mh, DocLinkMH, GeneratedDocLinkMH,
 });

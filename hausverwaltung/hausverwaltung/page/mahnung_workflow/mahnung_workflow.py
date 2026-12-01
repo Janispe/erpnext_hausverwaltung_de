@@ -13,7 +13,7 @@ import re
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, date_diff, flt, nowdate
+from frappe.utils import add_days, cint, date_diff, flt, nowdate, validate_email_address
 
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
     _resolve_dunning_type,
@@ -22,7 +22,7 @@ from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
     create_bulk_dunning as create_op_bulk_dunning,
 )
-from hausverwaltung.hausverwaltung.utils.display_titles import apartment_location, label_with_id
+from hausverwaltung.hausverwaltung.utils.display_titles import apartment_location
 from hausverwaltung.hausverwaltung.utils.dunning_creation import validate_dunning_invoice
 from hausverwaltung.hausverwaltung.utils.dunning_payment_schedule import require_overdue_payment_rows
 from hausverwaltung.hausverwaltung.utils.serienbrief_print import (
@@ -353,6 +353,7 @@ def _build_mieter(customer: str) -> dict | None:
     # recommendation, while creation evaluates the actually selected invoices.
     mahnstufe = max(dunning_counts.values(), default=0)
     empf_vorlage = recommendations[mahnstufe]
+    recipients, recipient_issue = _customer_email_recipients(customer)
     return {
         "id": cust.name,
         "name": cust.customer_name,
@@ -360,7 +361,8 @@ def _build_mieter(customer: str) -> dict | None:
         "adresse": [cust.customer_name],
         **_tenancy_location(customer),
         "kostenstelle": "",
-        "email": getattr(cust, "email_id", "") or "",
+        "email_recipients": recipients,
+        "email_recipient_issue": recipient_issue,
         "verbrauchertyp": "gewerbe" if cust.customer_type == "Company" else "privat",
         "mahnstufe": mahnstufe,
         "empf_vorlage": empf_vorlage,
@@ -399,20 +401,20 @@ def _history_entry(dunning_name: str) -> dict:
     zinsbetrag = flt(doc.get("total_interest"))
     gebuehr = flt(doc.get("dunning_fee"))
     summe = flt(doc.get("grand_total") or outstanding + zinsbetrag + gebuehr)
+    dispatch = _dispatch_details(doc)
     return {
         "datum": str(doc.get("posting_date") or ""),
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
         "beleg": doc.name,
-        "kanal": "Brief",
-        "status": "Gebucht",
+        **dispatch,
         "frist": str(doc.get("due_date") or ""),
         "belege": belege,
         "hauptforderung": outstanding,
         "zinsBetrag": zinsbetrag,
         "gebuehr": gebuehr,
         "summe": summe,
-        "docs": [{"id": doc.name, "desc": f"Dunning-Doc · {doc.get('dunning_type')}", "amount": summe}],
+        "docs": _dispatch_document_links(doc, summe, dispatch),
     }
 
 
@@ -421,7 +423,7 @@ def _history_entry(dunning_name: str) -> dict:
 # ───────────────────────────────────────────────────────────────────────────
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_dunning(
     sales_invoices: str | list,
     dunning_type: str,
@@ -434,6 +436,7 @@ def create_dunning(
     serienbrief_vorlage: str | None = None,
     serienbrief_werte: str | list | dict | None = None,
     finalize: bool = True,
+    email_recipients: str | list | None = None,
 ) -> dict:
     """Erzeugt und finalisiert eine Mahnung aus dem separaten Mahnungs-Workflow.
 
@@ -457,9 +460,11 @@ def create_dunning(
     if len(customers) != 1:
         frappe.throw(_("Eine Mahnung darf nur Rechnungen eines Mieters enthalten."))
     customer = invoices[0].customer
-    email_recipients = _customer_email_recipients(customer) if "E-Mail" in (kanal or "") else []
-    if "E-Mail" in (kanal or "") and not email_recipients:
-        frappe.throw(_("Für {0} ist keine E-Mail-Adresse hinterlegt.").format(label_with_id("Customer", customer)))
+    if kanal not in {"Brief", "E-Mail", "Brief + E-Mail"}:
+        frappe.throw(_("Bitte einen gültigen Versandweg auswählen."))
+    recipients = []
+    if _as_bool(finalize) and "E-Mail" in kanal:
+        recipients = _confirmed_email_recipients(customer, email_recipients)
     new_due_date = add_days(posting_date or nowdate(), int(frist_tage or 7))
 
     result = create_op_bulk_dunning(
@@ -504,34 +509,24 @@ def create_dunning(
 
     summe = flt(getattr(doc, "grand_total", 0) or getattr(doc, "outstanding_amount", 0) or sum(flt(si.outstanding_amount) for si in invoices))
     pdf_content = _render_dunning_pdf(doc)
+    email_queue = _send_dunning_email(doc, recipients=recipients, pdf_content=pdf_content) if recipients else None
     pdf_file = _save_dunning_pdf(doc, pdf_content)
-    email_queue = None
-    if "E-Mail" in (kanal or ""):
-        email_queue = _send_dunning_email(doc, recipients=email_recipients, pdf_content=pdf_content)
+    doc.db_set("hv_dispatch", frappe.as_json({
+        "kanal": kanal,
+        "recipients": recipients,
+        "pdf": pdf_file.file_url,
+        "email_queue": email_queue,
+    }))
 
-    docs = [{"id": dunning_name, "desc": f"Dunning · {doc.dunning_type}", "amount": summe}]
-    if doc.get("hv_dunning_fee_sales_invoice"):
-        docs.append(
-            {
-                "id": doc.get("hv_dunning_fee_sales_invoice"),
-                "desc": "Sales Invoice · Mahngebühr/Verzugszinsen",
-                "amount": flt(doc.get("dunning_amount")),
-            }
-        )
-    if pdf_file:
-        docs.append({"id": pdf_file.file_url, "desc": "PDF · HV Dunning Letter", "amount": None})
-    if email_queue:
-        docs.append({"id": email_queue, "desc": "E-Mail Queue · Mahnung", "amount": None})
-
+    dispatch = _dispatch_details(doc)
+    docs = _dispatch_document_links(doc, summe, dispatch)
     return {
         "dunning": dunning_name,
         "summe": summe,
         "docs": docs,
         "docstatus": doc.docstatus,
         "draft": False,
-        "kanal": kanal,
-        "pdf": pdf_file.file_url if pdf_file else None,
-        "email_queue": email_queue,
+        **dispatch,
     }
 
 
@@ -729,37 +724,53 @@ def _save_dunning_pdf(doc, pdf_content: bytes):
     return file_doc
 
 
-def _customer_email_recipients(customer: str) -> list[str]:
-    recipients: list[str] = []
-    email = frappe.db.get_value("Customer", customer, "email_id")
-    if email:
-        recipients.append(email)
+def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
+    contracts = frappe.get_all("Mietvertrag", filters={"kunde": customer}, pluck="name", limit_page_length=2)
+    if len(contracts) != 1:
+        return [], _("Dem Debitor ist kein eindeutiger Mietvertrag zugeordnet.")
 
-    contact_links = frappe.get_all(
-        "Dynamic Link",
-        filters={"link_doctype": "Customer", "link_name": customer, "parenttype": "Contact"},
+    contacts = set(frappe.get_all(
+        "Vertragspartner", filters={"parent": contracts[0], "parenttype": "Mietvertrag", "parentfield": "mieter"},
+        pluck="mieter",
+    ))
+    links = {"link_doctype": "Customer", "parenttype": "Contact"}
+    contacts.update(frappe.get_all("Dynamic Link", filters={**links, "link_name": customer}, pluck="parent"))
+    shared = set(frappe.get_all(
+        "Dynamic Link", filters={**links, "parent": ["in", list(contacts)], "link_name": ["!=", customer]},
         pluck="parent",
-        limit_page_length=0,
-    )
-    if contact_links:
-        for row in frappe.get_all(
-            "Contact Email",
-            filters={"parent": ("in", contact_links)},
-            fields=["email_id"],
-            limit_page_length=0,
-        ):
-            if row.email_id:
-                recipients.append(row.email_id)
+    )) if contacts else set()
 
-    out = []
-    for value in recipients:
-        value = (value or "").strip()
-        if value and value not in out:
-            out.append(value)
-    return out
+    values = [frappe.db.get_value("Customer", customer, "email_id")]
+    if contacts - shared:
+        values.extend(frappe.get_all("Contact Email", filters={
+            "parent": ["in", list(contacts - shared)], "parenttype": "Contact", "parentfield": "email_ids",
+        }, pluck="email_id"))
+    recipients = set()
+    for value in values:
+        address = (value or "").strip()
+        if address and validate_email_address(address) == address:
+            recipients.add(address)
+    if recipients:
+        return sorted(recipients), None
+    if shared:
+        return [], _("Keine gültige vertragsbezogene Adresse. Adressen gemeinsam verknüpfter Kontakte sind nur über den Vertragskunden auswählbar.")
+    return [], _("Beim Vertragskunden und seinen Kontakten fehlt eine gültige E-Mail-Adresse.")
 
 
-def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes) -> str | None:
+def _confirmed_email_recipients(customer: str, selected: str | list | None) -> list[str]:
+    allowed, issue = _customer_email_recipients(customer)
+    if issue:
+        frappe.throw(issue)
+    if isinstance(selected, str):
+        selected = frappe.parse_json(selected)
+    if not isinstance(selected, list) or not selected:
+        frappe.throw(_("Bitte mindestens eine E-Mail-Adresse bestätigen."))
+    if any(not isinstance(address, str) or address not in allowed for address in selected):
+        frappe.throw(_("Die bestätigte Empfängerliste passt nicht mehr zum Mietvertrag. Bitte laden Sie den Editor neu."))
+    return sorted(set(selected))
+
+
+def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes) -> str:
     subject = _("Mahnung {0}").format(doc.name)
     message = _(
         "Sehr geehrte Damen und Herren,<br><br>"
@@ -776,7 +787,87 @@ def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes) -> st
         reference_name=doc.name,
         delayed=True,
     )
-    return getattr(queue_doc, "name", None)
+    if not getattr(queue_doc, "name", None) or {row.recipient for row in queue_doc.recipients} != set(recipients):
+        frappe.throw(_("Die Warteschlange konnte die bestätigte Empfängerliste nicht übernehmen. Bitte prüfen Sie Versandkonto und Abmeldungen."))
+    return queue_doc.name
+
+
+def _dispatch_queue(doc, dispatch, *, for_update=False):
+    name = dispatch.get("email_queue")
+    if not name:
+        return None
+    try:
+        queue = frappe.get_doc("Email Queue", name, for_update=for_update)
+    except frappe.DoesNotExistError:
+        frappe.clear_last_message()
+        return None
+    if queue.reference_doctype == "Dunning" and queue.reference_name == doc.name:
+        return queue
+    return None
+
+
+def _dispatch_details(doc) -> dict:
+    dispatch = frappe.parse_json(doc.get("hv_dispatch") or "{}")
+    queue = _dispatch_queue(doc, dispatch)
+    status = _("Versandstatus unbekannt")
+    can_retry = False
+    if queue:
+        if queue.status == "Sent":
+            status = _("E-Mail versendet")
+        elif queue.status == "Error":
+            status = _("E-Mail-Versand fehlgeschlagen")
+            can_retry = doc.docstatus == 1
+        elif queue.status == "Partially Sent" or (queue.status == "Not Sent" and queue.retry and queue.error):
+            status = _("E-Mail-Versandfehler – automatische Wiederholung")
+        elif queue.status in {"Not Sent", "Sending"}:
+            status = _("E-Mail eingereiht")
+    elif dispatch.get("kanal") == "Brief" and dispatch.get("pdf"):
+        status = _("Brief-PDF erzeugt")
+    return {
+        "kanal": dispatch.get("kanal") or _("Unbekannt"),
+        "status": status,
+        "email_recipients": dispatch.get("recipients", []),
+        "email_sent_to": sorted(row.recipient for row in queue.recipients if row.status == "Sent") if queue else [],
+        "email_queue": queue.name if queue else None,
+        "can_retry_email": can_retry,
+        "pdf": dispatch.get("pdf"),
+    }
+
+
+def _dispatch_document_links(doc, amount, dispatch) -> list[dict]:
+    docs = [{"id": doc.name, "desc": f"Dunning-Doc · {doc.dunning_type}", "amount": amount}]
+    if fee_invoice := doc.get("hv_dunning_fee_sales_invoice"):
+        docs.append({
+            "id": fee_invoice, "desc": "Sales Invoice · Mahngebühr/Verzugszinsen",
+            "amount": flt(doc.get("dunning_amount")),
+        })
+    if dispatch["pdf"]:
+        docs.append({"id": dispatch["pdf"], "desc": "PDF · HV Dunning Letter", "amount": None})
+    if dispatch["email_queue"]:
+        docs.append({"id": dispatch["email_queue"], "desc": "E-Mail Queue · Mahnung", "amount": None})
+    return docs
+
+
+@frappe.whitelist(methods=["POST"])
+def retry_dunning_email(dunning: str) -> dict:
+    doc = frappe.get_doc("Dunning", dunning, for_update=True)
+    doc.check_permission("submit")
+    if doc.docstatus != 1:
+        frappe.throw(_("Nur für eine gebuchte Mahnung kann der E-Mail-Versand wiederholt werden."))
+    dispatch = frappe.parse_json(doc.get("hv_dispatch") or "{}")
+    queue = _dispatch_queue(doc, dispatch, for_update=True)
+    if not queue:
+        frappe.throw(_("Für diese Mahnung ist kein nachweisbarer E-Mail-Auftrag vorhanden."))
+    if queue.status == "Error":
+        recorded = set(dispatch.get("recipients", []))
+        if {row.recipient for row in queue.recipients} != recorded:
+            frappe.throw(_("Die Empfängerliste der Warteschlange wurde verändert."))
+        pending = [row.recipient for row in queue.recipients if row.status != "Sent"]
+        _confirmed_email_recipients(doc.customer, pending)
+        # Keep the original queue, including the per-recipient Sent markers used by Frappe.
+        queue.db_set({"status": "Not Sent", "retry": 0, "error": None})
+    return _dispatch_details(doc)
+
 
 
 @frappe.whitelist()
@@ -785,13 +876,16 @@ def cancel_dunning(dunning: str) -> dict:
     if not dunning:
         frappe.throw(_("Keine Mahnung angegeben."))
 
-    doc = frappe.get_doc("Dunning", dunning)
+    doc = frappe.get_doc("Dunning", dunning, for_update=True)
     doc.check_permission("cancel")
     if doc.docstatus == 2:
         return {"dunning": doc.name, "docstatus": doc.docstatus, "cancelled": True}
     if doc.docstatus != 1:
         frappe.throw(_("Nur gebuchte Mahnungen können storniert werden."))
 
+    queue = _dispatch_queue(doc, frappe.parse_json(doc.get("hv_dispatch") or "{}"), for_update=True)
+    if queue and queue.status in {"Not Sent", "Sending", "Partially Sent"}:
+        frappe.throw(_("Der E-Mail-Versand läuft noch. Bitte prüfen Sie zuerst den Versandstatus."))
     fee_invoice = doc.get("hv_dunning_fee_sales_invoice")
     doc.cancel()
     doc.reload()
@@ -829,18 +923,18 @@ def get_dunning_detail(dunning: str) -> dict:
     zinsbetrag = flt(doc.get("total_interest"))
     gebuehr = flt(doc.get("dunning_fee"))
     summe = flt(doc.get("grand_total") or outstanding + zinsbetrag + gebuehr)
+    dispatch = _dispatch_details(doc)
     return {
         "beleg": doc.name,
         "datum": str(doc.get("posting_date") or ""),
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
-        "kanal": "Brief",
-        "status": "Gebucht",
+        **dispatch,
         "frist": str(doc.get("due_date") or ""),
         "belege": belege,
         "hauptforderung": outstanding,
         "zinsBetrag": zinsbetrag,
         "gebuehr": gebuehr,
         "summe": summe,
-        "docs": [{"id": doc.name, "desc": f"Dunning-Doc · {doc.get('dunning_type')}", "amount": summe}],
+        "docs": _dispatch_document_links(doc, summe, dispatch),
     }

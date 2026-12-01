@@ -3,8 +3,13 @@ from datetime import date
 from unittest.mock import MagicMock, patch
 
 import frappe
+from frappe.email.doctype.email_account.email_account import EmailAccount
+from frappe.email.doctype.email_queue import email_queue as email_queue_module
+from frappe.email.doctype.email_queue.email_queue import EmailQueue, SendMailContext
 
+from hausverwaltung.hausverwaltung.overrides import test_payment_dimensions_integration as payment_tests
 from hausverwaltung.hausverwaltung.page.mahnung_workflow import mahnung_workflow
+from hausverwaltung.hausverwaltung.utils import test_dunning_installments_integration as installment_tests
 
 
 class TestDunningRecommendations(unittest.TestCase):
@@ -27,6 +32,7 @@ class TestDunningRecommendations(unittest.TestCase):
 			patch.object(mahnung_workflow, "_submitted_dunning_count", side_effect=counts.get) as count,
 			patch.object(mahnung_workflow, "_resolve_dunning_type", side_effect=lambda level: f"Stage {level}") as resolve,
 			patch.object(mahnung_workflow, "_tenancy_location", return_value={}),
+			patch.object(mahnung_workflow, "_customer_email_recipients", return_value=([], None)),
 		):
 			result = mahnung_workflow._build_mieter("CUST-1")
 		self.assertEqual({call.args[0] for call in count.call_args_list}, set(counts))
@@ -67,6 +73,7 @@ class TestDunningAccessAndTenancyIdentity(unittest.TestCase):
 			patch.object(mahnung_workflow.frappe, "get_list", return_value=[]) as get_list, \
 			patch.object(mahnung_workflow, "_resolve_dunning_type", return_value="Mahnung"), \
 			patch.object(mahnung_workflow, "_tenancy_location", return_value={}), \
+			patch.object(mahnung_workflow, "_customer_email_recipients", return_value=([], None)), \
 			patch.object(mahnung_workflow, "nowdate", return_value="2026-10-16"):
 			mahnung_workflow._build_mieter("CUST-1")
 		self.assertEqual(get_list.call_args_list[0].kwargs["filters"]["due_date"], ["<", "2026-10-16"])
@@ -232,3 +239,158 @@ class TestSerienbriefVariableAssignments(unittest.TestCase):
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
+	"""Real bookings and queue rows on the disposable site, with an intercepted transport."""
+
+	test_plain_save_preserves_empty_and_populated_dimensions_and_gl = None
+	test_real_full_and_partial_reconciliation_preserves_dimensions_and_gl = None
+	test_submitted_dimension_change_is_rejected_even_with_core_check_disabled = None
+
+	def setUp(self):
+		if not frappe.conf.get("hv_disposable_test_site"):
+			self.skipTest("Requires the disposable agent CI site")
+		# The shared fixture checks its own opt-in flag.
+		with patch.dict(frappe.conf, {"hv_isolated_integration_test": 1}):
+			super().setUp()
+
+	def _contact(self, addresses, *contracts):
+		contact = frappe.get_doc({
+			"doctype": "Contact",
+			"first_name": self.point + frappe.generate_hash(length=6),
+			"email_ids": [{"email_id": address, "is_primary": index == 0}
+				for index, address in enumerate(addresses)],
+			"links": [{"link_doctype": "Customer", "link_name": contract.kunde} for contract in contracts],
+		}).insert()
+		for contract in contracts:
+			contract.append("mieter", {"mieter": contact.name, "rolle": "Hauptmieter"}).db_insert()
+		return contact
+
+	def _invoice(self):
+		return installment_tests.TestDunningInstallmentsIntegration._invoice(self)
+
+	def _letter_type(self, invoice):
+		label = self.point
+		return frappe.get_doc({
+			"doctype": "Dunning Type", "dunning_type": label, "company": self.company,
+			"dunning_fee": 5, "rate_of_interest": 0, "income_account": invoice.items[0].income_account,
+			"cost_center": self.cc,
+		}).insert().name
+
+	def _queue_names(self, dunning):
+		return frappe.get_all("Email Queue", filters={
+			"reference_doctype": "Dunning", "reference_name": dunning,
+		}, pluck="name")
+
+	def test_scoped_recipients_and_retry_reuse_the_booked_letter_fee_and_queue(self):
+		customer = self.contract.kunde
+		invoice = self._invoice()
+		args = {
+			"sales_invoices": [invoice.name], "dunning_type": self._letter_type(invoice),
+			"posting_date": "2026-10-16", "zinsen_aktiv": False, "kanal": "Brief + E-Mail",
+		}
+
+		options = mahnung_workflow._build_mieter(customer)
+		self.assertEqual(options["email_recipients"], [])
+		self.assertIn("fehlt", options["email_recipient_issue"])
+		with self.assertRaisesRegex(frappe.ValidationError, "fehlt eine gültige"):
+			mahnung_workflow.create_dunning(**args, email_recipients=["missing@example.invalid"])
+
+		other = payment_tests.fixture(auto_customer=True)[-1]
+		self.assertNotEqual(customer, other.kunde)
+		foreign = "other-contract@example.invalid"
+		self._contact([foreign], self.contract, other)
+		frappe.db.set_value("Customer", other.kunde, "email_id", foreign)
+		self._contact(["first@example.invalid", "second@example.invalid", "unselected@example.invalid"], self.contract)
+		selected = ["first@example.invalid", "second@example.invalid"]
+
+		options = mahnung_workflow._build_mieter(customer)
+		self.assertEqual(options["email_recipients"], [*selected, "unselected@example.invalid"])
+		self.assertEqual(mahnung_workflow._customer_email_recipients(other.kunde), ([foreign], None))
+		with self.assertRaisesRegex(frappe.ValidationError, "passt nicht mehr zum Mietvertrag"):
+			mahnung_workflow.create_dunning(**args, email_recipients=[selected[0], foreign])
+		with self.assertRaisesRegex(frappe.ValidationError, "mindestens eine E-Mail-Adresse"):
+			mahnung_workflow.create_dunning(**args, email_recipients=[])
+
+		pdf = b"%PDF-1.4\n% synthetic test PDF\n"
+		account = frappe.new_doc("Email Account", email_id="sender@example.invalid")
+		with (
+			patch.object(EmailAccount, "find_outgoing", return_value=account),
+			patch.object(mahnung_workflow, "_render_dunning_pdf", return_value=pdf),
+			patch.object(EmailQueue, "send") as send,
+		):
+			result = mahnung_workflow.create_dunning(**args, email_recipients=frappe.as_json(selected))
+			with self.assertRaisesRegex(frappe.ValidationError, "bereits Mahnung"):
+				mahnung_workflow.create_dunning(**args, email_recipients=selected)
+		send.assert_not_called()
+		dunning = result["dunning"]
+		doc = frappe.get_doc("Dunning", dunning)
+		fee = doc.hv_dunning_fee_sales_invoice
+		self.assertTrue(fee)
+		self.assertEqual(frappe.db.get_value("Sales Invoice", fee, "docstatus"), 1)
+		self.assertEqual(result["status"], "E-Mail eingereiht")
+		self.assertEqual(result["email_recipients"], selected)
+		queue = frappe.get_doc("Email Queue", result["email_queue"])
+		self.assertEqual({row.recipient for row in queue.recipients}, set(selected))
+		self.assertEqual(self._queue_names(dunning), [queue.name])
+
+		# Core transitions and per-recipient evidence, with a fake SMTP session.
+		session = MagicMock()
+		session.has_extn.return_value = False
+		session.sendmail.side_effect = [None, RuntimeError("synthetic SMTP failure")]
+		queue.db_set("retry", 3)
+		first, second = [row.recipient for row in queue.recipients]
+
+		def connect(ctx):
+			ctx.smtp_server = frappe._dict(session=session)
+			ctx.email_account_doc = frappe._dict(service="SMTP", append_emails_to_sent_folder=False)
+
+		with (
+			patch.object(SendMailContext, "fetch_outgoing_server", connect),
+			patch.object(SendMailContext, "notify_failed_email"),
+			patch.object(EmailQueue, "can_send_now", lambda q: q.is_to_be_sent()),
+			patch.object(email_queue_module, "get_email_retry_limit", return_value=3),
+			patch.object(email_queue_module, "get_hook_method", return_value=None),
+			patch.object(frappe.db, "commit"),
+			patch.dict(frappe.flags, {"testing_email": True}),
+		):
+			with self.assertRaisesRegex(RuntimeError, "synthetic SMTP failure"):
+				queue.send()
+			history = mahnung_workflow._history_entry(dunning)
+			self.assertEqual(history["status"], "E-Mail-Versand fehlgeschlagen")
+			self.assertEqual(history["email_sent_to"], [first])
+			self.assertTrue(history["can_retry_email"])
+			for _ in range(2):
+				self.assertEqual(mahnung_workflow.retry_dunning_email(dunning)["status"], "E-Mail eingereiht")
+			session.sendmail.side_effect = None
+			queue.reload().send()
+		self.assertEqual([call.kwargs["to_addrs"] for call in session.sendmail.call_args_list], [first, second, second])
+		detail = mahnung_workflow.get_dunning_detail(dunning)
+		self.assertEqual(detail["status"], "E-Mail versendet")
+		self.assertEqual(detail["email_sent_to"], selected)
+		self.assertFalse(detail["can_retry_email"])
+		self.assertEqual(self._queue_names(dunning), [queue.name])
+		self.assertEqual(frappe.get_all("Dunning", filters={"customer": customer}, pluck="name"), [dunning])
+		self.assertEqual(frappe.get_all("Sales Invoice", filters={
+			"customer": customer, "hv_is_dunning_fee_invoice": 1,
+		}, pluck="name"), [fee])
+
+	def test_previews_and_drafts_do_not_send_and_history_needs_evidence(self):
+		invoice = self._invoice()
+		args = {"sales_invoices": [invoice.name], "dunning_type": self._letter_type(invoice),
+			"posting_date": "2026-10-16", "zinsen_aktiv": False}
+		pdf = b"%PDF-1.4\n% synthetic test PDF\n"
+		with patch.object(frappe, "sendmail") as send, patch.object(
+			mahnung_workflow, "_render_dunning_pdf", return_value=pdf,
+		):
+			self.assertTrue(mahnung_workflow.render_dunning_preview_pdf(**args)["pdf_base64"])
+			draft = mahnung_workflow.create_dunning(**args, kanal="E-Mail", finalize=False)
+			self.assertTrue(draft["draft"])
+			self.assertEqual(mahnung_workflow._history_entry(draft["dunning"])["status"], "Versandstatus unbekannt")
+			frappe.get_doc("Dunning", draft["dunning"]).delete()
+			letter = mahnung_workflow.create_dunning(**args)
+			self.assertEqual(letter["status"], "Brief-PDF erzeugt")
+			self.assertTrue(mahnung_workflow.render_dunning_preview_pdf(dunning=letter["dunning"])["pdf_base64"])
+		send.assert_not_called()
+		self.assertEqual(self._queue_names(letter["dunning"]), [])
