@@ -1274,9 +1274,9 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
     doc = frappe.get_doc("Serienbrief Vorlage", template)
     doc.content = (
         "<p>Briefvariante-" + str(i) + " {{ ansprechpartner }} {{ kontonummer }}</p>"
-        "<p>Debitor {{ objekt.customer.name }}</p>"
+        "<p>Vertragskunde {{ objekt.customer.customer_name }}</p>"
         "{% for posten in objekt.overdue_payments %}"
-        "<p>Vertrag {{ posten.sales_invoice.mietvertrag.name }} Beleg {{ posten.sales_invoice.name }}</p>"
+        "<p>Wohnung {{ posten.sales_invoice.wohnung.name }} Beleg {{ posten.sales_invoice.name }}</p>"
         "{% endfor %}"
     )
     doc.append("variables", {"variable": "kontonummer", "label": "Empfänger-IBAN", "variable_type": "String", "optional": 1})
@@ -1286,8 +1286,6 @@ for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.
     if i == 0:
         doc.variablen_werte = json.dumps({"kontonummer": {"value": "TEST-IBAN-STANDARD"}})
     doc.save()
-for fixture in json.loads(${JSON.stringify(JSON.stringify(fixtures))}):
-    frappe.db.set_value("Sales Invoice", fixture["sales_invoice"], "mietvertrag", fixture["mietvertrag"])
 frappe.db.commit()`);
 		additionalInvoices = benchPython(`import frappe, json
 from hausverwaltung.cypress_fixtures import _ensure_test_item
@@ -1334,7 +1332,7 @@ print(json.dumps(names))`);
 		await expect(recommendation()).toHaveCount(0);
 		await expect(letter()).toHaveValue(partial.serienbrief_vorlage);
 		const mixedText = await visiblePdfText();
-		expect(mixedText).toContain(ambiguous.mietvertrag);
+		expect(mixedText).toContain(`Vertragskunde ${ambiguous.customer_name}`);
 		expect(mixedText).toContain(settlement);
 		expect(mixedText).toContain(ambiguous.sales_invoice);
 
@@ -1426,7 +1424,11 @@ print(json.dumps(names))`);
 		const preview = previewBody.message;
 		const previewText = pdfText(preview.pdf_base64);
 		expect(previewText).toContain("Briefvariante-0 HV104-Fallwert TEST-IBAN-STANDARD");
-		expect(previewText).toContain(`Vertrag ${partial.mietvertrag} Beleg ${partial.sales_invoice}`);
+		expect(previewText).toContain(`Vertragskunde ${partial.customer_name}`);
+		expect(previewText).toContain(`Wohnung ${partial.wohnung} Beleg ${partial.sales_invoice}`);
+		expect(readDunningInvariant(partial).leases).toEqual([
+			expect.objectContaining({ name: partial.mietvertrag, kunde: partial.customer, wohnung: partial.wohnung }),
+		]);
 		expect(previewText).not.toContain(ambiguous.sales_invoice);
 		await expect(page.locator(".mh-pdf-preview-frame")).toBeVisible();
 		await captureLetterChoice("briefauswahl-teilzahlung.png");
@@ -1527,7 +1529,11 @@ frappe.db.commit()`);
 		await openInvoice(settlement);
 		await chooseAndCheckPdf({ sales_invoice: settlement }, partial.serienbrief_vorlage, "Briefvariante-1");
 		const secondPreview = await visiblePdfText();
-		expect(secondPreview).toContain(`Vertrag ${ambiguous.mietvertrag} Beleg ${settlement}`);
+		expect(secondPreview).toContain(`Vertragskunde ${ambiguous.customer_name}`);
+		expect(secondPreview).toContain(`Wohnung ${ambiguous.wohnung} Beleg ${settlement}`);
+		expect(readDunningInvariant(ambiguous).leases).toEqual([
+			expect.objectContaining({ name: ambiguous.mietvertrag, kunde: ambiguous.customer, wohnung: ambiguous.wohnung }),
+		]);
 		expect(secondPreview).not.toContain(partial.sales_invoice);
 		await emailChannel.click();
 		await expect(recipient(confirmedAddress)).not.toBeChecked();
