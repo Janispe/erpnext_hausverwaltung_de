@@ -35,7 +35,7 @@ class TestDunningRecommendations(unittest.TestCase):
 			patch.object(mahnung_workflow, "_history_entry", side_effect=lambda name: {"beleg": name}),
 			patch.object(mahnung_workflow, "_submitted_dunning_count", side_effect=counts.get) as count,
 			patch.object(mahnung_workflow, "_resolve_dunning_type", side_effect=lambda level: f"Stage {level}") as resolve,
-			patch.object(mahnung_workflow, "_tenancy_location", return_value={}),
+			patch.object(mahnung_workflow, "_customer_tenancy", return_value=None),
 			patch.object(mahnung_workflow, "_customer_email_recipients", return_value=([], None)),
 		):
 			result = mahnung_workflow._build_mieter("CUST-1")
@@ -79,6 +79,40 @@ class TestDunningLetterEvidence(unittest.TestCase):
 		}
 		with patch.object(frappe, "get_cached_doc", return_value=settings):
 			self.assertEqual(mahnung_workflow._load_briefregeln([{"name": "Public"}]), {"standard": "Public"})
+
+	def test_claim_types_require_exact_positions_and_consistent_tenancy(self):
+		contract = frappe._dict(name="MV-1", wohnung="W-1")
+		cases = [
+			("rent", ["Miete", "Betriebskosten", "Heizkosten"], "W-1", "MV-1|05/2026", None),
+			("bk", ["BK Nachzahlung"], "W-1", None, None),
+			("hk", ["HK Nachzahlung"], None, None, "W-1"),
+			("other", ["Mahngebuehr"], "W-1", None, None),
+			("mixed", ["Miete", "BK Nachzahlung"], "W-1", None, None),
+			("legacy", ["Guthaben/Nachzahlungen"], None, None, None),
+			("advance_only", ["Betriebskosten"], "W-1", "MV-1|05/2026", None),
+			("wrong_unit", ["Miete"], "W-2", None, None),
+			("wrong_item_unit", ["BK Nachzahlung"], "W-1", None, "W-2"),
+			("wrong_lease", ["Miete"], "W-1", "MV-2|05/2026", None),
+			("malformed_reference", ["Miete"], "W-1", "MV-1|13/2026", None),
+		]
+		invoices = [
+			frappe._dict(name=name, wohnung=unit, mietabrechnung_id=reference, remarks="Staffelmiete")
+			for name, _, unit, reference, _ in cases
+		]
+		items = [
+			frappe._dict(parent=name, item_code=code, wohnung=item_unit)
+			for name, codes, _, _, item_unit in cases
+			for code in codes
+		]
+		with patch.object(frappe, "get_all", return_value=items):
+			self.assertEqual(
+				mahnung_workflow._invoice_claim_types(contract, invoices),
+				{"rent": "miete", "bk": "bk_nachzahlung", "hk": "hk_nachzahlung",
+				 "other": "sonstige", "mixed": "gemischt"},
+			)
+		with patch.object(frappe, "get_all") as get_all:
+			self.assertEqual(mahnung_workflow._invoice_claim_types(None, invoices), {})
+		get_all.assert_not_called()
 
 	def test_contract_schedule_requires_current_rent_and_real_future_increase(self):
 		current = frappe._dict(art="Monatlich", von="2026-01-01", miete=800)
@@ -166,7 +200,7 @@ class TestDunningAccessAndTenancyIdentity(unittest.TestCase):
 		with patch.object(mahnung_workflow.frappe, "get_doc", return_value=MagicMock()), \
 			patch.object(mahnung_workflow.frappe, "get_list", return_value=[]) as get_list, \
 			patch.object(mahnung_workflow, "_resolve_dunning_type", return_value="Mahnung"), \
-			patch.object(mahnung_workflow, "_tenancy_location", return_value={}), \
+			patch.object(mahnung_workflow, "_customer_tenancy", return_value=None), \
 			patch.object(mahnung_workflow, "_customer_email_recipients", return_value=([], None)), \
 			patch.object(mahnung_workflow, "nowdate", return_value="2026-10-16"):
 			mahnung_workflow._build_mieter("CUST-1")
@@ -227,7 +261,7 @@ class TestDunningAccessAndTenancyIdentity(unittest.TestCase):
 		with patch.object(mahnung_workflow.frappe, "get_all", return_value=[frappe._dict(name="MV-1", wohnung="WHG-1"), frappe._dict(name="MV-2", wohnung="WHG-2")]), \
 			patch.object(mahnung_workflow, "apartment_location") as location, \
 			self.assertRaisesRegex(frappe.ValidationError, "nicht eindeutig"):
-			mahnung_workflow._tenancy_location("CUST-1")
+			mahnung_workflow._customer_tenancy("CUST-1")
 		location.assert_not_called()
 
 	def test_dunning_detail_checks_the_specific_document_before_reading_amounts(self):
