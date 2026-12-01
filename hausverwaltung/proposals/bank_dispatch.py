@@ -182,4 +182,5 @@ def assignment(import_name, dispatch_id):
 	doc = _check_import(import_name, "read")
 	package = PACKAGE_PREFIX + dispatch_id
 	check_package(agent, doc, package)
-	return {"import_name": doc.name, "package": package}
+	existing = frappe.db.get_value("HV Proposal Package", package, "agent") == agent
+	return {"import_name": doc.name, "package": package, "existing_package": package if existing else None}

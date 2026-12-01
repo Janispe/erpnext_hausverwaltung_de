@@ -172,6 +172,7 @@ class TestBankDispatch(unittest.TestCase):
 				self.assertEqual(dispatch.assignment(name, job_id)["package"], package)
 				self.assertEqual(bank_packages.publish(name, package, lanes), {"package": package})
 				self.assertEqual(bank_packages.publish(name, package, lanes), {"package": package})
+				self.assertEqual(dispatch.assignment(name, job_id)["existing_package"], package)
 				frappe.db.commit()
 			finally:
 				frappe.set_user("Administrator")
