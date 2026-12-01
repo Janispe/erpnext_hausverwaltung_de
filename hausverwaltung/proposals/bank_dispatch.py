@@ -17,6 +17,23 @@ CSV_FIELDS = (
 	"buchungstag", "betrag", "richtung", "iban", "auftraggeber",
 	"verwendungszweck", "currency", "transaction_id",
 )
+REVIEW_FIELDS = (
+	"name", *CSV_FIELDS, "party_type", "party", "bank_transaction", "payment_entry",
+	"payment_document", "payment_document_type", "journal_entry", "row_status", "error", "reference",
+)
+
+
+def automatic(package):
+	return isinstance(package, str) and package.startswith(PACKAGE_PREFIX)
+
+
+def _review_rows(doc):
+	return [{field: row.get(field) for field in REVIEW_FIELDS}
+		for row in (child.as_dict(convert_dates_to_str=True) for child in doc.rows)]
+
+
+def snapshot(doc):
+	return domain.digest([doc.name, doc.bank_account, _review_rows(doc)])
 
 
 def enabled():
@@ -165,9 +182,9 @@ def retry(import_name, dispatch_id):
 
 def check_package(agent, doc, package):
 	"""Reserve automatic package IDs and reject results for replaced CSV rows."""
-	if not package.startswith(PACKAGE_PREFIX):
+	if not automatic(package):
 		return
-	if not enabled() or agent != frappe.conf.get("hv_bank_agent_user"):
+	if agent != frappe.conf.get("hv_bank_agent_user"):
 		raise frappe.PermissionError
 	job = frappe.get_doc(JOB, package.removeprefix(PACKAGE_PREFIX))
 	if job.import_name != doc.name or not _matches(job, doc):
@@ -183,4 +200,9 @@ def assignment(import_name, dispatch_id):
 	package = PACKAGE_PREFIX + dispatch_id
 	check_package(agent, doc, package)
 	existing = frappe.db.get_value("HV Proposal Package", package, "agent") == agent
-	return {"import_name": doc.name, "package": package, "existing_package": package if existing else None}
+	result = {"import_name": doc.name, "package": package, "existing_package": package if existing else None}
+	if not existing:
+		result["snapshot"] = snapshot(doc)
+		doc.apply_fieldlevel_read_permissions()
+		result.update(bank_account=doc.bank_account, rows=_review_rows(doc))
+	return result

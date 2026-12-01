@@ -24,22 +24,31 @@ class BankWorkerTests(unittest.TestCase):
         self.assertEqual(fingerprint["iban"], "")
 
     @patch.object(worker, "request")
-    def test_automatic_assignment_uses_bound_package_and_no_manual_lookups(self, request):
+    def test_automatic_assignment_uses_bound_package_and_server_snapshot(self, request):
         request.side_effect = [
-            {"message": {"package": "BANK-AUTO-abc", "existing_package": None}},
-            {"data": {"name": "BAI-TEST", "bank_account": "Demo Bank", "rows": [self.row]}},
+            {"message": {"import_name": "BAI-TEST", "package": "BANK-AUTO-abc",
+                         "existing_package": None, "rows": [self.row], "snapshot": "server-snapshot",
+                         "bank_account": "Demo Bank"}},
             {"data": {"company": "Demo"}},
             {"message": {"package": "BANK-AUTO-abc"}},
         ]
         statement = worker.read_statement("BAI-TEST", "abc")
-        self.assertEqual(request.call_args_list[:3], [
+        self.assertEqual(request.call_args_list[:2], [
             call("/api/method/hausverwaltung.proposals.bank_dispatch.assignment?import_name=BAI-TEST&dispatch_id=abc"),
-            call("/api/resource/Bankauszug%20Import/BAI-TEST"),
             call("/api/resource/Bank%20Account/Demo%20Bank"),
         ])
-        self.decisions["snapshot"] = statement["snapshot"]
+        self.decisions["snapshot"] = "server-snapshot"
         self.assertEqual(worker.publish(statement, self.decisions), {"package": "BANK-AUTO-abc"})
         self.assertEqual(request.call_args.args[1]["package"], "BANK-AUTO-abc")
+        self.assertEqual(request.call_args.args[1]["snapshot"], "server-snapshot")
+
+    @patch.object(worker, "request")
+    def test_automatic_retry_confirms_existing_package_even_after_snapshot_changes(self, request):
+        request.return_value = {"message": {"import_name": "BAI-TEST", "package": "BANK-AUTO-abc",
+                                           "existing_package": "BANK-AUTO-abc"}}
+        statement = worker.read_statement("BAI-TEST", "abc")
+        self.assertEqual(worker.publish(statement, self.decisions), {"package": "BANK-AUTO-abc"})
+        request.assert_called_once()
 
     @patch.object(worker, "request")
     def test_rejects_stale_input_and_reuses_duplicate(self, request):

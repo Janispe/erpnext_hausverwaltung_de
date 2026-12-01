@@ -43,31 +43,31 @@ def read_statement(name, dispatch_id=None):
     assigned = os.environ.get("HV_BANK_ALLOWED_IMPORT")
     if assigned and assigned != name:
         raise ValueError("Dieser Pilotzugang ist an einen anderen Import gebunden.")
-    assignment = None
     if dispatch_id:
         params = urllib.parse.urlencode({"import_name": name, "dispatch_id": dispatch_id})
-        assignment = request("/api/method/hausverwaltung.proposals.bank_dispatch.assignment?" + params)["message"]
-    doc = request("/api/resource/Bankauszug%20Import/" + urllib.parse.quote(name, safe=""))["data"]
-    rows = [{key: row.get(key) for key in ROW_FIELDS} for row in doc.get("rows", [])]
-    if not rows:
-        raise ValueError("Der Bankauszug enthält noch keine Importzeilen.")
-    snapshot = digest([doc["name"], doc["bank_account"], rows])
-    if assignment:
-        package = assignment["package"]
-        existing = assignment["existing_package"]
+        statement = request("/api/method/hausverwaltung.proposals.bank_dispatch.assignment?" + params)["message"]
+        if statement["existing_package"]:
+            return statement
     else:
+        doc = request("/api/resource/Bankauszug%20Import/" + urllib.parse.quote(name, safe=""))["data"]
+        rows = [{key: row.get(key) for key in ROW_FIELDS} for row in doc.get("rows", [])]
+        if not rows:
+            raise ValueError("Der Bankauszug enthält noch keine Importzeilen.")
+        snapshot = digest([doc["name"], doc["bank_account"], rows])
         package = "BANK-" + snapshot
         path = "/api/method/hausverwaltung.hausverwaltung.page.bankimport_v2.bankimport_v2.get_overview"
         overview = request(path, {"import_name": doc["name"]})["message"]
         current = (overview["import"].get("ki") or {}).get("package")
-        existing = current if current == package else None
-    bank_account = doc["bank_account"]
-    bank = request("/api/resource/Bank%20Account/" + urllib.parse.quote(bank_account, safe=""))["data"]
-    return {"import_name": doc["name"], "bank_account": bank_account, "company": bank.get("company"),
-            "snapshot": snapshot, "package": package, "rows": rows, "existing_package": existing}
+        statement = {"import_name": doc["name"], "bank_account": doc["bank_account"], "rows": rows,
+                     "snapshot": snapshot, "package": package, "existing_package": current if current == package else None}
+    bank = request("/api/resource/Bank%20Account/" + urllib.parse.quote(statement["bank_account"], safe=""))["data"]
+    return statement | {"company": bank.get("company")}
 
 
 def publish(statement, decisions):
+    automatic = statement["package"].startswith("BANK-AUTO-")
+    if automatic and statement.get("existing_package"):
+        return {"package": statement["existing_package"]}
     if decisions.get("snapshot") != statement["snapshot"]:
         raise ValueError("Import geändert. Stand neu einlesen und Vorschläge neu prüfen.")
     if statement.get("existing_package"):
@@ -93,6 +93,8 @@ def publish(statement, decisions):
         lanes.append({"row": row["name"], "steps": steps})
     data = {"import_name": statement["import_name"], "package": statement["package"],
             "lanes": lanes, "reason": decisions.get("reason", "")}
+    if automatic:
+        data["snapshot"] = statement["snapshot"]
     return request("/api/method/hausverwaltung.proposals.bank_packages.publish", data)["message"]
 
 

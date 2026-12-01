@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
 import hashlib
 import hmac
 import json
@@ -17,6 +18,7 @@ from hausverwaltung import cypress_fixtures as fixtures
 from hausverwaltung.hausverwaltung.doctype.bankauszug_import.bankauszug_import import parse_csv
 from hausverwaltung.hausverwaltung.page.bankimport_v2.bankimport_v2 import get_overview
 from hausverwaltung.proposals import bank_action, bank_dispatch as dispatch, bank_packages
+from hausverwaltung.proposals import frappe_service
 
 HEADER = "Buchungstag;Betrag;Verwendungszweck\n"
 CSV = HEADER + "03.04.2026;100,00;Eindeutige Referenz TEST-4711\n04.04.2026;17,00;Offene Zuordnung\n"
@@ -166,21 +168,47 @@ class TestBankDispatch(unittest.TestCase):
 				}],
 			}, {"row": rows[1].name, "note": "Kein eindeutiger Beleg gefunden."}]
 
-			try:
-				frappe.set_user(agent)
+			with self._agent(agent):
 				self.assertFalse(frappe.has_permission("Bankauszug Import", "write", doc=name))
-				self.assertEqual(dispatch.assignment(name, job_id)["package"], package)
-				self.assertEqual(bank_packages.publish(name, package, lanes), {"package": package})
-				self.assertEqual(bank_packages.publish(name, package, lanes), {"package": package})
-				self.assertEqual(dispatch.assignment(name, job_id)["existing_package"], package)
+				assignment = dispatch.assignment(name, job_id)
+				self.assertEqual(assignment["package"], package)
+				self.assertEqual([row["name"] for row in assignment["rows"]], [row.name for row in rows])
+			frappe.db.set_value(rows[0].doctype, rows[0].name, "auftraggeber", "Nachträglich ergänzt")
+			frappe.db.commit()
+			with self._agent(agent):
+				with self.assertRaisesRegex(frappe.ValidationError, "seit der Prüfung geändert"):
+					bank_packages.publish(name, package, lanes, snapshot=assignment["snapshot"])
+			frappe.db.rollback()
+			with self._agent(agent):
+				snapshot = dispatch.assignment(name, job_id)["snapshot"]
+				self.assertEqual(bank_packages.publish(name, package, lanes, snapshot=snapshot), {"package": package})
 				frappe.db.commit()
-			finally:
-				frappe.set_user("Administrator")
+			frappe.db.set_value(rows[0].doctype, rows[0].name, "auftraggeber", rows[0].auftraggeber)
+			frappe.db.commit()
+			with self._agent(agent):
+				self.assertEqual(dispatch.assignment(name, job_id)["existing_package"], package)
+				self.assertEqual(bank_packages.publish(name, package, lanes, snapshot=snapshot), {"package": package})
+				frappe.db.commit()
 			overview = get_overview(name)
 			self.assertEqual(overview["import"]["ki"]["package"], package)
 			self.assertEqual(overview["rows"][0]["ki"]["status"], "Pending")
 			self.assertEqual(overview["import"]["ki"]["counts"]["none"], 1)
 			self.assertFalse(any(row["paymentDocument"] for row in overview["rows"]))
+
+			bank_packages.record_request(package, rows[1].name, "Bitte auf Journalbuchung prüfen.")
+			frappe.db.commit()
+			first_step = overview["rows"][0]["ki"]["steps"][0]
+			binding = {"id": first_step["proposal"], "revision": first_step["revision"], "hash": first_step["hash"]}
+			with self._agent(agent):
+				self.assertEqual([request.row for request in bank_packages.open_requests(name)], [rows[1].name])
+				step = deepcopy(lanes[0]["steps"][0])
+				revised = frappe_service.revise(binding, step["payload"], metadata=step["metadata"])
+				self.assertEqual(revised["revision"], 2)
+				step["payload"].update(row=rows[1].name, fingerprint=bank_action.fingerprint(rows[1]))
+				step["metadata"]["lane"] = {"key": rows[1].name, "label": "Nachgeprüfte Zeile"}
+				bank_packages.answer_abstention(name, package, rows[1].name, [step])
+				frappe.db.commit()
+				self.assertEqual(bank_packages.open_requests(name), [])
 
 			frappe.db.set_value("Bankauszug Import", name, "csv_file", self._file(CSV.replace("17,00", "18,00")))
 			self.assertEqual(parse_csv(name)["count"], 2)
@@ -198,6 +226,15 @@ class TestBankDispatch(unittest.TestCase):
 			with patch.object(dispatch.requests, "post") as post:
 				dispatch.deliver_jobs()
 				post.assert_not_called()
+
+	@staticmethod
+	@contextmanager
+	def _agent(user):
+		frappe.set_user(user)
+		try:
+			yield
+		finally:
+			frappe.set_user("Administrator")
 
 	@staticmethod
 	def _file(content):
