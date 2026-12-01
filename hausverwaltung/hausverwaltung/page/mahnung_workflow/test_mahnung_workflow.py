@@ -468,7 +468,8 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		other = payment_tests.fixture(auto_customer=True)[-1]
 		self.assertNotEqual(customer, other.kunde)
 		foreign = "other-contract@example.invalid"
-		shared_contact = self._contact([foreign], self.contract, other)
+		shared_contact = self._contact([foreign], other)
+		shared_contact.append("links", {"link_doctype": "Customer", "link_name": customer}).db_insert()
 		frappe.db.set_value("Customer", customer, {
 			"customer_primary_contact": shared_contact.name, "email_id": foreign,
 		})
@@ -479,7 +480,7 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 
 		options = mahnung_workflow._build_mieter(customer)
 		self.assertEqual(options["email_recipients"], [*selected, "unselected@example.invalid"])
-		self.assertEqual(mahnung_workflow._customer_email_recipients(other.kunde), ([other_email], None))
+		self.assertEqual(mahnung_workflow._customer_email_recipients(other.kunde), ([foreign, other_email], None))
 		with self.assertRaisesRegex(frappe.ValidationError, "passt nicht mehr zum Mietvertrag"):
 			mahnung_workflow.create_dunning(**args, email_recipients=[selected[0], foreign])
 		with self.assertRaisesRegex(frappe.ValidationError, "mindestens eine E-Mail-Adresse"):
@@ -576,6 +577,129 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		self.assertEqual(archived["status"], "E-Mail versendet")
 		self.assertEqual(archived["email_sent_to"], selected)
 		self.assertIsNone(archived["email_queue"])
+
+	def test_explicit_shared_contact_is_scoped_to_each_readable_contract(self):
+		first_invoice = self._invoice()
+		company, cost_center, _, flat, other = payment_tests.fixture(auto_customer=True)
+		second_fixture = frappe._dict(company=company, cc=cost_center, flat=flat, contract=other, helper=self.helper)
+		second_invoice = installment_tests.TestDunningInstallmentsIntegration._invoice(second_fixture)
+		self.assertNotEqual(first_invoice.customer, second_invoice.customer)
+		self.assertNotEqual(first_invoice.wohnung, second_invoice.wohnung)
+
+		shared = "shared@example.invalid"
+		other_only = "other@example.invalid"
+		legacy = "legacy@example.invalid"
+		contact = self._contact([shared], self.contract, other)
+		foreign_contact = self._contact([other_only], other)
+		self._contact([legacy]).append("links", {
+			"link_doctype": "Customer", "link_name": self.contract.kunde,
+		}).db_insert()
+		args = {
+			"dunning_type": self._letter_type(first_invoice), "posting_date": "2026-10-16",
+			"zinsen_aktiv": False, "mahngebuehr": 0,
+		}
+		first_args = dict(args, sales_invoices=[first_invoice.name])
+		second_args = dict(args, sales_invoices=[second_invoice.name])
+
+		with patch.object(mahnung_workflow, "nowdate", return_value="2026-12-01"):
+			first = mahnung_workflow._build_mieter(first_invoice.customer)
+			second = mahnung_workflow._build_mieter(second_invoice.customer)
+		self.assertEqual(first["email_recipients"], [legacy, shared])
+		self.assertEqual(second["email_recipients"], [other_only, shared])
+		self.assertEqual([row["beleg"] for row in first["posten"]], [first_invoice.name])
+		self.assertEqual([row["beleg"] for row in second["posten"]], [second_invoice.name])
+
+		with (
+			patch.object(EmailAccount, "find_outgoing", return_value=frappe.new_doc(
+				"Email Account", email_id="sender@example.invalid",
+			)),
+			patch.object(mahnung_workflow, "_render_dunning_pdf", return_value=b"%PDF-1.4"),
+			patch.object(EmailQueue, "send") as send,
+			patch.object(frappe, "sendmail", wraps=frappe.sendmail) as queue_mail,
+		):
+			mahnung_workflow.render_dunning_preview_pdf(**first_args)
+			draft = mahnung_workflow.create_dunning(**first_args, kanal="E-Mail", finalize=False)
+			self.assertEqual(self._queue_names(draft["dunning"]), [])
+			frappe.get_doc("Dunning", draft["dunning"]).delete()
+			with self.assertRaisesRegex(frappe.ValidationError, "passt nicht mehr zum Mietvertrag"):
+				mahnung_workflow.create_dunning(**first_args, kanal="E-Mail", email_recipients=[other_only])
+			with self.assertRaisesRegex(frappe.ValidationError, "nur Rechnungen eines Mieters"):
+				mahnung_workflow.create_dunning(
+					**args, sales_invoices=[first_invoice.name, second_invoice.name],
+					kanal="E-Mail", email_recipients=[shared],
+				)
+
+			partner = frappe.get_doc("Vertragspartner", frappe.db.get_value(
+				"Vertragspartner", {"parent": self.contract.name, "mieter": contact.name},
+			))
+			frappe.db.delete("Vertragspartner", {"name": partner.name})
+			with self.assertRaisesRegex(frappe.ValidationError, "passt nicht mehr zum Mietvertrag"):
+				mahnung_workflow.create_dunning(**first_args, kanal="E-Mail", email_recipients=[shared])
+			queue_mail.assert_not_called()
+			partner.db_insert()
+			first_result = mahnung_workflow.create_dunning(**first_args, kanal="E-Mail", email_recipients=[shared])
+			second_result = mahnung_workflow.create_dunning(
+				**second_args, kanal="E-Mail", email_recipients=[shared, other_only],
+			)
+		send.assert_not_called()
+		self.assertEqual(queue_mail.call_count, 2)
+
+		for result, invoice, recipients in (
+			(first_result, first_invoice, {shared}), (second_result, second_invoice, {shared, other_only}),
+		):
+			dunning = frappe.get_doc("Dunning", result["dunning"])
+			queue = frappe.get_doc("Email Queue", result["email_queue"])
+			self.assertEqual(dunning.customer, invoice.customer)
+			self.assertEqual({row.sales_invoice for row in dunning.overdue_payments}, {invoice.name})
+			self.assertEqual(queue.reference_name, dunning.name)
+			self.assertEqual({row.recipient for row in queue.recipients}, recipients)
+			queue.update_status("Error", error="synthetic failure")
+
+		role = frappe.get_doc({"doctype": "Role", "role_name": self.point}).insert()
+		for doctype in ("Sales Invoice", "Dunning", "Customer", "Mietvertrag", "Wohnung"):
+			frappe.get_doc({
+				"doctype": "Custom DocPerm", "parent": doctype, "parenttype": "DocType",
+				"parentfield": "permissions", "role": role.name, "read": 1, "permlevel": 0,
+				"create": int(doctype == "Dunning"), "submit": int(doctype == "Dunning"),
+			}).db_insert()
+			frappe.clear_cache(doctype=doctype)
+		user = frappe.get_doc({
+			"doctype": "User", "email": f"{self.point}@example.invalid", "first_name": "Mahnfall Test",
+			"send_welcome_email": 0, "roles": [{"role": role.name}],
+		}).insert()
+		frappe.get_doc({
+			"doctype": "User Permission", "user": user.name, "allow": "Wohnung", "for_value": self.flat.name,
+			"apply_to_all_doctypes": 0, "applicable_for": "Mietvertrag",
+		}).insert()
+		previous_user = frappe.session.user
+		try:
+			frappe.set_user(user.name)
+			self.assertTrue(frappe.has_permission("Mietvertrag", "read", doc=self.contract.name))
+			self.assertFalse(frappe.has_permission("Mietvertrag", "read", doc=other.name))
+			self.assertFalse(frappe.has_permission("Contact", "read", doc=contact))
+			with patch.object(mahnung_workflow, "nowdate", return_value="2026-12-01"):
+				detail = mahnung_workflow._build_mieter(first_invoice.customer)
+			self.assertEqual(detail["email_recipients"], [])
+			self.assertNotIn(contact.full_name, frappe.as_json(detail))
+			self.assertNotIn(foreign_contact.full_name, frappe.as_json(detail))
+			detail = mahnung_workflow.get_dunning_detail(first_result["dunning"])
+			self.assertEqual(detail["email_recipients"], [])
+			self.assertFalse(detail["can_retry_email"])
+			with self.assertRaisesRegex(frappe.ValidationError, "fehlt eine gültige"):
+				mahnung_workflow.retry_dunning_email(first_result["dunning"])
+			with self.assertRaisesRegex(frappe.ValidationError, "fehlt eine gültige"):
+				mahnung_workflow.create_dunning(**first_args, kanal="E-Mail", email_recipients=[shared])
+		finally:
+			frappe.set_user(previous_user)
+
+		frappe.db.delete("Vertragspartner", {"name": partner.name})
+		with self.assertRaisesRegex(frappe.ValidationError, "passt nicht mehr zum Mietvertrag"):
+			mahnung_workflow.retry_dunning_email(first_result["dunning"])
+		frappe.db.set_value("Contact Email", contact.email_ids[0].name, "email_id", "new@example.invalid")
+		with self.assertRaisesRegex(frappe.ValidationError, "passt nicht mehr zum Mietvertrag"):
+			mahnung_workflow.retry_dunning_email(second_result["dunning"])
+		for result in (first_result, second_result):
+			self.assertEqual(frappe.db.get_value("Email Queue", result["email_queue"], "status"), "Error")
 
 	def test_cancelled_failed_queue_cannot_send_after_standard_retry(self):
 		address = "cancelled@example.invalid"
