@@ -148,6 +148,10 @@ Der Startbefehl heißt `codex`, damit Paperclip den Hello-Test ausführt.
 Das Skript braucht Python mit den genannten Bildbibliotheken im `PATH`
 der Agentenlaufzeit. Die eigentliche Codex CLI steht unter dem absoluten
 Pfad in `HV_RECEIPT_CODEX_BINARY`.
+Prüfe nach dem Speichern in Paperclip, dass der Agent bereit ist und
+`idle` erreicht. Setze einen pausierten Agenten in der isolierten Company
+fort. Ein erfolgreicher Adaptertest allein belegt noch keinen gestarteten
+Issue-Lauf.
 
 Hinterlege zusätzlich `HV_RECEIPT_PILOT_KEY` und `HV_RECEIPT_PILOT_SECRET`
 im Paperclip Secret Store. Lege diese Zugangsdaten für einen eigenen
@@ -158,6 +162,10 @@ Status. ERPNext bindet die bytegenaue Originaldatei, Vorschlagsschritte
 und FAC-Leseoperationen an den von Paperclip validierten Run. Der Worker
 entscheidet über Seitenzugriff, Rendern und Zuschnitt. Abgeschlossene
 Vorschläge, geprüfte Quellen und Rückfragen stehen in der Buchungs-Inbox.
+Bei lesbarem Händler führt der Mitarbeiter vor der Einreichung einen
+FAC-Abgleich in einer nativen JavaScript-Zelle aus. Die Zelle gibt nur die
+geprüfte Kurzliste zurück. Fehlen passende Quellen, bleibt die Auswahl leer
+und die Sachbearbeitung prüft die Kontierung.
 Bei `blocked` den technischen Fehler beheben und in Paperclip dasselbe
 Issue fortsetzen. ERPNext setzt beim ersten ausstehenden Bon fort.
 

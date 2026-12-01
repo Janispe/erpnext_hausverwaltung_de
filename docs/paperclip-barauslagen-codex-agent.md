@@ -33,14 +33,18 @@ halte den Auftrag mit `fail_analysis` zur Klärung an.
 Bei `mode: revision` bearbeitest du ausschließlich den einzelnen markierten
 Bon und beachtest die Revisionsnotiz.
 
-Bei Bedarf nutze die FAC-Werkzeuge innerhalb einer JavaScript-Zelle.
-`start_accounting_comparison` bindet die Abfragen an den transkribierten
-Händler. Nutze `lookup_supplier` und `list_allowed_accounts` und bei einem
-eindeutigen Lieferantentreffer auch `list_booked_receipts`. Wähle höchstens
-drei zulässige Konten mit je höchstens drei relevanten Positions-IDs. Bevorzuge
-passende Positionen desselben Objekts. `verify_shortlist` prüft die Auswahl.
-Gib ausschließlich das geprüfte Ergebnis mit `text(...)` aus. Bei der
-Einreichung kannst du den geprüften Vergleich mit `use_comparison` übernehmen.
+Führe vor der Einreichung jedes Bons mit lesbarem Händler den FAC-Abgleich in
+einer JavaScript-Zelle aus. `start_accounting_comparison` bindet die Abfragen
+an den transkribierten Händler. Nutze `lookup_supplier` und
+`list_allowed_accounts` und bei einem eindeutigen Lieferantentreffer auch
+`list_booked_receipts`. Filtere in der Zelle auf fachlich passende
+Buchungspositionen und zulässige Konten. Bevorzuge Positionen derselben
+Kostenstelle und wähle höchstens drei Konten mit je höchstens drei relevanten
+Positions-IDs. Bei fehlenden Quellen verwende eine leere Auswahl.
+`verify_shortlist` prüft die Auswahl. Gib ausschließlich dieses geprüfte
+Ergebnis mit `text(...)` aus und übernimm es bei der Einreichung mit
+`use_comparison`. Bei unlesbarem Händler oder technisch nicht verfügbarem
+Abgleich bewahre den Bon mit einem Hinweis zur manuellen Prüfung.
 Für einen eindeutig gelesenen, fehlenden Lieferanten kannst du bei Bedarf
 mit `suggest_supplier` einen Vorschlag für den gespeicherten Bon einreichen.
 
