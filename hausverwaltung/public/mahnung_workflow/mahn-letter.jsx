@@ -22,6 +22,7 @@ function LetterPreviewMH({ d }) {
     zinssatz: d.zinssatz,
     zinsenAktiv: d.zinsenAktiv,
     serienbriefVorlage: d.letterOverride,
+    expectedStageTemplate: d.expectedStageTemplate,
     kontonummer: d.kontonummer,
     variablen: d.variablen,
     invoiceRemarks: d.invoiceRemarks,

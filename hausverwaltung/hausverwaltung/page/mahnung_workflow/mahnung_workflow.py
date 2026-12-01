@@ -236,6 +236,20 @@ def _validate_letter_choice(template_name: str | None, dunning_type: str | None)
     frappe.throw(_("Bitte eine Serienbriefvorlage für Mahnungen auswählen."))
 
 
+def _resolve_letter_choice(
+    template_name: str | None, dunning_type: str, expected_stage_template: str | None
+) -> str | None:
+    if expected_stage_template is not None:
+        if template_name:
+            frappe.throw(_("Bitte entweder eine Briefvorlage oder den Standard der Mahnstufe auswählen."))
+        stage_template = _serienbrief_vorlage_for_dunning_type(dunning_type)
+        if (stage_template or "") != expected_stage_template:
+            frappe.throw(_("Der Standard der Mahnstufe wurde geändert. Bitte laden Sie den Editor neu und prüfen Sie die PDF-Vorschau."))
+        return stage_template
+    _validate_letter_choice(template_name, dunning_type)
+    return template_name or _serienbrief_vorlage_for_dunning_type(dunning_type)
+
+
 def _load_briefregeln(letters: list[dict]) -> dict[str, str]:
     if not letters:
         return {}
@@ -661,6 +675,7 @@ def create_dunning(
     serienbrief_werte: str | list | dict | None = None,
     finalize: bool = True,
     email_recipients: str | list | None = None,
+    expected_stage_template: str | None = None,
 ) -> dict:
     """Erzeugt und finalisiert eine Mahnung aus dem separaten Mahnungs-Workflow.
 
@@ -686,7 +701,7 @@ def create_dunning(
     customer = invoices[0].customer
     if not dunning_type or not frappe.db.exists("Dunning Type", dunning_type):
         frappe.throw(_("Bitte einen gültigen Mahnungstyp auswählen."))
-    _validate_letter_choice(serienbrief_vorlage, dunning_type)
+    effective_template = _resolve_letter_choice(serienbrief_vorlage, dunning_type, expected_stage_template)
     new_due_date = add_days(posting_date or nowdate(), int(frist_tage or 7))
 
     if kanal not in {"Brief", "E-Mail", "Brief + E-Mail"}:
@@ -702,7 +717,7 @@ def create_dunning(
         new_due_date=new_due_date,
         mahngebuehr_per_customer={customer: mahngebuehr} if mahngebuehr is not None else None,
         zinsen_aktiv=zinsen_aktiv,
-        serienbrief_vorlage_per_customer={customer: serienbrief_vorlage} if serienbrief_vorlage else None,
+        serienbrief_vorlage_per_customer={customer: effective_template} if effective_template else None,
         serienbrief_werte_per_customer={customer: serienbrief_werte} if serienbrief_werte else None,
     )
     if result.get("errors"):
@@ -795,6 +810,7 @@ def render_dunning_preview_pdf(
     serienbrief_vorlage: str | None = None,
     serienbrief_werte: str | list | dict | None = None,
     dunning: str | None = None,
+    expected_stage_template: str | None = None,
 ) -> dict:
     """Rendert die echte Mahnungs-PDF ohne ein Vorschau-Dokument zu speichern."""
     if not frappe.has_permission("Dunning", "read"):
@@ -816,6 +832,7 @@ def render_dunning_preview_pdf(
             zinsen_aktiv=zinsen_aktiv,
             serienbrief_vorlage=serienbrief_vorlage,
             serienbrief_werte=serienbrief_werte,
+            expected_stage_template=expected_stage_template,
         )
 
     pdf_content = _render_dunning_pdf(doc)
@@ -836,6 +853,7 @@ def _build_transient_dunning(
     zinsen_aktiv: bool,
     serienbrief_vorlage: str | None,
     serienbrief_werte: str | list | dict | None,
+    expected_stage_template: str | None = None,
 ):
     """Baut denselben Dunning-Kontext wie ``create_dunning``, aber nur in-memory."""
     if isinstance(sales_invoices, str):
@@ -856,7 +874,7 @@ def _build_transient_dunning(
     if not dunning_type or not frappe.db.exists("Dunning Type", dunning_type):
         frappe.throw(_("Bitte einen gültigen Mahnungstyp auswählen."))
 
-    _validate_letter_choice(serienbrief_vorlage, dunning_type)
+    effective_template = _resolve_letter_choice(serienbrief_vorlage, dunning_type, expected_stage_template)
     type_values = frappe.db.get_value(
         "Dunning Type", dunning_type, ["dunning_fee", "rate_of_interest"], as_dict=True
     ) or {}
@@ -879,7 +897,7 @@ def _build_transient_dunning(
         "outstanding_amount": sum(row["outstanding"] for row in overdue_rows),
         "dunning_fee": fee,
         "rate_of_interest": interest_rate if _as_bool(zinsen_aktiv) else 0,
-        "hv_serienbrief_vorlage": serienbrief_vorlage or _serienbrief_vorlage_for_dunning_type(dunning_type),
+        "hv_serienbrief_vorlage": effective_template,
     }.items():
         if frappe.get_meta("Dunning").get_field(fieldname):
             doc.set(fieldname, value)

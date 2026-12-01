@@ -1017,6 +1017,7 @@ try:
             raise AssertionError("Explizite Vorlage ohne Leserecht akzeptiert")
     context = workflow.get_dunning_context(${JSON.stringify(fixture.customer)})
     assert context["briefvorlagen"] == []
+    args["expected_stage_template"] = ${JSON.stringify(fixture.serienbrief_vorlage)}
     preview = workflow.render_dunning_preview_pdf(**args)
     draft = workflow.create_dunning(**args, finalize=False)
     print(json.dumps({
@@ -1511,6 +1512,24 @@ print(json.dumps(names))`);
 		await expect(confirmMail).toBeDisabled();
 		await expect(recipient(confirmedAddress)).not.toBeChecked();
 		await expect(recipient(otherAddress)).toHaveCount(0);
+
+		const setStageTemplate = (name) => benchPython(`import frappe
+assert frappe.conf.hv_disposable_test_site
+frappe.db.set_value("Dunning Type", ${JSON.stringify(standard.dunning_type)}, "hv_serienbrief_vorlage", ${JSON.stringify(name)})
+frappe.db.commit()`);
+		setStageTemplate(partial.serienbrief_vorlage);
+		try {
+			const changedStage = post("create_dunning");
+			await draftButton().click();
+			expect((await changedStage).ok()).toBe(false);
+			const changedStageDialog = page.getByRole("dialog").filter({ hasText: /Standard der Mahnstufe wurde geändert/ });
+			await expect(changedStageDialog).toBeVisible();
+			await changedStageDialog.getByRole("button").click();
+			expect(dunningsForInvoice(partial.sales_invoice)).toHaveLength(0);
+		} finally {
+			setStageTemplate(standard.serienbrief_vorlage);
+		}
+
 		await draftButton().click();
 		await expect(page.getByRole("heading", { name: "Mahnung-Draft erstellt" })).toBeVisible();
 		const [draft] = dunningsForInvoice(partial.sales_invoice);
@@ -1628,8 +1647,15 @@ frappe.db.commit()`);
 		expect(stopped).toMatchObject({ status: "Error", recipient: confirmedAddress });
 		expect(pdfText(stopped.pdf)).toBe(secondPreview);
 		await page.locator(".mh-sent-card").getByRole("button", { name: "Schließen" }).click();
-		await page.getByRole("button", { name: new RegExp(secondFinal.dunning) }).click();
-		await page.getByRole("button", { name: "Im Editor öffnen →" }).click();
+		const openSecondHistory = async () => {
+			await page.getByRole("button", { name: new RegExp(secondFinal.dunning) }).click();
+			await page.getByRole("button", { name: "Im Editor öffnen →" }).click();
+		};
+		await openSecondHistory();
+		await page.getByRole("button", { name: "Ansicht schließen", exact: true }).click();
+		await expect(selectInvoice(settlement)).toBeChecked();
+		await expect(selectInvoice(legacy)).not.toBeChecked();
+		await openSecondHistory();
 		await page.getByRole("button", { name: "Stornieren", exact: true }).click();
 		const cancelResponse = post("cancel_dunning");
 		await page.getByRole("dialog").locator(".modal-footer .btn-primary").click();

@@ -144,7 +144,9 @@ function MahnApp() {
     return window.MAHN_ADAPTER.stageWithLetter(stageWithDefaults, letters.find((letter) => letter.name === name));
   };
   const vorlage = withLetter(stage, letterName);
-  const letterOverride = letterName === null || (letterName === "" && !stage.custom) ? null : vorlage.serienbrief_vorlage;
+  const usesStageTemplate = letterName === "" && !stage.custom;
+  const expectedStageTemplate = usesStageTemplate ? (stage.serienbrief_vorlage || "") : null;
+  const letterOverride = !letterChosen || usesStageTemplate ? null : vorlage.serienbrief_vorlage;
 
   const [mahndatum, setMahndatum] = useStateApp(M.TODAY);
   const [kanal, setKanal] = useStateApp("Brief");
@@ -269,6 +271,11 @@ function MahnApp() {
   const selectMieter = (id) => {
     setMieterId(id);
     setupFresh(M.mieter.find((m) => m.id === id), { useUrlSelection: true });
+  };
+
+  const closeBookedDunning = () => {
+    setupFresh(mieter, { useUrlSelection: true });
+    window.scrollTo(0, 0);
   };
 
   // Gebuchte Mahnung in der großen Seite öffnen → gesperrte Ansicht
@@ -419,7 +426,7 @@ function MahnApp() {
     dunningType: vorlage.dunning_type,
     letterChosen,
     serienbriefVorlage: letterChosen ? vorlage.serienbrief_vorlage : null,
-    letterOverride,
+    letterOverride, expectedStageTemplate,
     dunning: locked ? viewEntry.beleg : null,
     mahndatum, frist, kanal, anrede, betreff, einleitung, schluss,
     fristTage,
@@ -444,7 +451,7 @@ function MahnApp() {
       try {
         const r = await window.MAHN_ACTIONS.createDunning({
           party: mieter.id, vorlageKey, dunningType: vorlage.dunning_type, serienbriefVorlage: letterOverride,
-          mahndatum, fristTage, kanal,
+          mahndatum, fristTage, kanal, expectedStageTemplate,
           belege: posten.map((p) => p.beleg),
           mahngebuehr: gebuehr, zinssatz, zinsenAktiv,
           kontonummer, variablen: varValues, invoiceRemarks: selectedInvoiceRemarks,
@@ -517,7 +524,7 @@ function MahnApp() {
       mieter.historie = (mieter.historie || []).filter((h) => h.beleg !== viewEntry.beleg);
       setViewEntry(null);
       setPastDetail(null);
-      setupFresh(mieter);
+      closeBookedDunning();
       const feeHint = result?.fee_sales_invoice ? ` · Mahngebühr-Rechnung ${result.fee_sales_invoice} wurde mitstorniert` : "";
       setToast(`Mahnung ${viewEntry.beleg} storniert${feeHint}.`);
     } catch (e) {
@@ -612,7 +619,7 @@ function MahnApp() {
               )}
               <button className="mk-btn" onClick={cancelCurrentDunning}>Stornieren</button>
               <button className="mk-btn" onClick={() => { setViewEntry(null); setToast("Entsperrt — jetzt als neue Mahnung bearbeitbar"); }}>Als neue Mahnung bearbeiten</button>
-              <button className="mk-btn mk-btn-primary" onClick={() => { setupFresh(mieter); window.scrollTo(0, 0); }}>Schließen</button>
+              <button className="mk-btn mk-btn-primary" onClick={closeBookedDunning}>Schließen</button>
             </div>
           </div>
         )}
@@ -913,7 +920,7 @@ function MahnApp() {
             <strong>{fmtEUR_mh(summe)}</strong>
           </div>
           {locked ? (
-            <button className="mk-btn mh-actionbar-cta" onClick={() => { setupFresh(mieter); window.scrollTo(0, 0); }}>
+            <button className="mk-btn mh-actionbar-cta" onClick={closeBookedDunning}>
               Ansicht schließen
             </button>
           ) : (

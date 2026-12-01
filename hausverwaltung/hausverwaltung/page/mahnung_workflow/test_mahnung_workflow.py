@@ -512,8 +512,8 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		})
 		other_email = "other-exclusive@example.invalid"
 		self._contact([other_email], other)
-		self._contact(["first@example.invalid", "second@example.invalid", "unselected@example.invalid"], self.contract)
 		selected = ["first@example.invalid", "second@example.invalid"]
+		recipient_contact = self._contact([*selected, "unselected@example.invalid"], self.contract)
 
 		options = mahnung_workflow._build_mieter(customer)
 		self.assertEqual(options["email_recipients"], [*selected, "unselected@example.invalid"])
@@ -552,8 +552,9 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		session = MagicMock()
 		session.has_extn.return_value = False
 		session.sendmail.side_effect = [None, RuntimeError("synthetic SMTP failure")]
-		queue.db_set("retry", 3)
 		first, second = [row.recipient for row in queue.recipients]
+		pending_email = next(row for row in recipient_contact.email_ids if row.email_id == second)
+		changed_address = "changed@example.invalid"
 
 		def connect(ctx):
 			ctx.smtp_server = frappe._dict(session=session)
@@ -568,12 +569,28 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			patch.object(frappe.db, "commit"),
 			patch.dict(frappe.flags, {"testing_email": True}),
 		):
+			# The scheduler rechecks the addresses even before the first SMTP attempt.
+			frappe.db.set_value("Contact Email", pending_email.name, "email_id", changed_address)
+			queue.send()
+			session.sendmail.assert_not_called()
+			self.assertEqual(queue.reload().status, "Error")
+			frappe.db.set_value("Contact Email", pending_email.name, "email_id", second)
+			mahnung_workflow.retry_dunning_email(dunning)
+			queue.reload().db_set("retry", 3)
 			with self.assertRaisesRegex(RuntimeError, "synthetic SMTP failure"):
 				queue.send()
 			history = mahnung_workflow._history_entry(dunning)
 			self.assertEqual(history["status"], "E-Mail-Versand fehlgeschlagen")
 			self.assertEqual(history["email_sent_to"], [first])
 			self.assertTrue(history["can_retry_email"])
+			# Frappe's own retry bypasses the guided retry endpoint, but not the SMTP guard.
+			frappe.db.set_value("Contact Email", pending_email.name, "email_id", changed_address)
+			email_queue_module.retry_sending([queue.name])
+			email_queue_module.send_now(queue.name, force_send=True)
+			self.assertEqual(session.sendmail.call_count, 2)
+			self.assertEqual(queue.reload().status, "Error")
+			self.assertEqual([row.recipient for row in queue.recipients if row.status == "Sent"], [first])
+			frappe.db.set_value("Contact Email", pending_email.name, "email_id", second)
 			aged = add_days(nowdate(), -45)
 			frappe.db.set_value("Email Queue", queue.name, "creation", aged)
 			frappe.db.set_value("Email Queue Recipient", {"parent": queue.name}, "creation", aged)

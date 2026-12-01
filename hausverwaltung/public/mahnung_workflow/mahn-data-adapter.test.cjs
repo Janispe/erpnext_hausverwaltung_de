@@ -157,9 +157,14 @@ test("preview, draft and final letter send the same explicit template to the ser
   }
   assert.deepEqual(calls.slice(1).map((call) => call.args.finalize), [0,1]);
 
-  await actions.previewDunning({ ...payload, serienbriefVorlage: null });
-  await actions.createDunning({ ...payload, serienbriefVorlage: null, finalize: false });
-  assert.deepEqual(calls.slice(-2).map((call) => call.args.serienbrief_vorlage), [null, null]);
+  const stage = { ...payload, serienbriefVorlage: null, expectedStageTemplate: "Standard" };
+  await actions.previewDunning(stage);
+  await actions.createDunning({ ...stage, finalize: false });
+  await actions.createDunning(stage);
+  for (const {args} of calls.slice(-3)) {
+    assert.equal(args.serienbrief_vorlage, null);
+    assert.equal(args.expected_stage_template, "Standard");
+  }
 });
 
 test("only homogeneous proven claims can trigger a letter recommendation", () => {

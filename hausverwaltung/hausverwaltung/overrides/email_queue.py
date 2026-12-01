@@ -6,9 +6,32 @@ from frappe.email.doctype.email_queue.email_queue import EmailQueue
 from frappe.query_builder import Interval
 from frappe.query_builder.functions import Now
 
+from hausverwaltung.hausverwaltung.doctype.hv_dunning_dispatch.hv_dunning_dispatch import load_dispatch
+
 
 DUNNING_DISPATCH_ACTIVE = 1
 DUNNING_DISPATCH_CANCELLED = 2
+
+
+def _has_current_dunning_recipients(queue):
+    from hausverwaltung.hausverwaltung.page.mahnung_workflow.mahnung_workflow import _customer_email_recipients
+
+    if queue.reference_doctype != "Dunning":
+        return False
+    dunning = frappe.db.get_value("Dunning", queue.reference_name, ["customer", "docstatus"], as_dict=True)
+    if not dunning or dunning.docstatus != 1:
+        return False
+
+    dispatch = load_dispatch(queue.reference_name)
+    if (
+        dispatch.get("email_queue") != queue.name
+        or dispatch.get("communication") != queue.communication
+        or set(dispatch.get("recipients", [])) != {row.recipient for row in queue.recipients}
+    ):
+        return False
+
+    allowed, _issue = _customer_email_recipients(dunning.customer)
+    return all(row.status == "Sent" or row.recipient in allowed for row in queue.recipients)
 
 
 class DunningAwareEmailQueue(EmailQueue):
@@ -23,6 +46,9 @@ class DunningAwareEmailQueue(EmailQueue):
             return
         if current.hv_dunning_dispatch == DUNNING_DISPATCH_CANCELLED:
             current.update_status("Error", error=_("Die referenzierte Mahnung wurde storniert."))
+            return
+        if not _has_current_dunning_recipients(current):
+            current.update_status("Error", error=_("Die offenen Empfänger passen nicht mehr zum Mietvertrag."))
             return
         return super(DunningAwareEmailQueue, current).send(*args, **kwargs)
 
