@@ -537,7 +537,7 @@ async function installOpWorkflowMocks(page, state) {
 					verbrauchertyp: "privat",
 					mahnstufe: row.mahnstufe || 0,
 					empf_vorlage: "zahlungserinnerung_hp",
-					historie: [],
+					historie: state.initialHistory || [],
 					posten: (row.invoices || []).map((invoice) => ({
 						beleg: invoice.sales_invoice,
 						art: "Sales Invoice",
@@ -549,7 +549,7 @@ async function installOpWorkflowMocks(page, state) {
 						offen: invoice.outstanding_amount,
 						overdue_days: invoice.age_days || 1,
 					})),
-				}],
+				}, ...(state.otherTenant ? [state.otherTenant] : [])],
 				vorlagen: [{
 					key: "zahlungserinnerung_hp",
 					tpl_id: TEMPLATE,
@@ -592,7 +592,7 @@ async function installOpWorkflowMocks(page, state) {
 
 
 		if (method.endsWith("mahnung_workflow.get_dunning_detail") && state.emailRecipients) {
-			const recipients = JSON.parse(state.createdDunnings[0].email_recipients);
+			const recipients = JSON.parse(state.createdDunnings[0]?.email_recipients || "[]");
 			await fulfillJson(route, {
 				beleg: args.dunning, stufe: "Zahlungserinnerung - HP", datum: TODAY, frist: "2026-06-18",
 				kanal: "E-Mail", status: "E-Mail versendet",
@@ -823,6 +823,40 @@ test("Mahneditor reiht ausschließlich bestätigte Adressen ein und aktualisiert
 	await page.getByRole("button", { name: /DUN-UI-CREATED-1/ }).click();
 	await expect(page.locator(".mh-past-status")).toContainText("E-Mail versendet");
 	await expect(page.locator(".mh-past-body")).toContainText("Der Empfang ist unbestätigt.");
+});
+
+test("Mahneditor verwirft die Historienantwort des vorherigen Mieters", async ({ page }) => {
+	const state = {
+		createdDunnings: [],
+		emailRecipients: [],
+		initialHistory: [{ beleg: "DUN-OTHER-TENANT", datum: TODAY, stufe: "Zahlungserinnerung", kanal: "E-Mail" }],
+		otherTenant: {
+			id: "CUST-UI-SECOND", name: "Zweiter Testmieter", adresse: ["Zweiter Testmieter"],
+			verbrauchertyp: "privat", mahnstufe: 0, empf_vorlage: "zahlungserinnerung_hp", posten: [], historie: [],
+		},
+	};
+	await login(page);
+	await installOpWorkflowMocks(page, state);
+	let requestStarted;
+	const requested = new Promise((resolve) => { requestStarted = resolve; });
+	let completeRequest;
+	const release = new Promise((resolve) => { completeRequest = resolve; });
+	const detailUrl = "**/api/method/**.get_dunning_detail";
+	await page.route(detailUrl, async (route) => {
+		requestStarted();
+		await release;
+		await route.fallback();
+	});
+	await page.goto("/app/mahnung-workflow?party=CUST-UI-MAHN");
+	await page.getByRole("button", { name: /DUN-OTHER-TENANT/ }).click();
+	await requested;
+	await page.locator(".mh-tenant-select").selectOption("CUST-UI-SECOND");
+	await expect(page.locator(".mh-tenant-select")).toHaveValue("CUST-UI-SECOND");
+	const response = page.waitForResponse((response) => response.url().endsWith(".get_dunning_detail"));
+	completeRequest();
+	await response;
+	await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+	await expect(page.locator(".mh-past-card")).toHaveCount(0);
 });
 
 test("OP-Skonto-Vorschau erhält die Rechnungs-Cents bei halben Centbeträgen", async ({ page }, testInfo) => {

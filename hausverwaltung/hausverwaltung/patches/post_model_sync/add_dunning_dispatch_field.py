@@ -12,4 +12,14 @@ def execute():
             "read_only": 1,
             "no_copy": 1,
         }],
+        "Email Queue": [{
+            "fieldname": "hv_dunning_dispatch",
+            "label": "Offenen Mahnversand für Wiederholung aufbewahren",
+            "fieldtype": "Check",
+            "insert_after": "status",
+            "hidden": 1,
+            "read_only": 1,
+            "no_copy": 1,
+            "default": "0",
+        }],
     })

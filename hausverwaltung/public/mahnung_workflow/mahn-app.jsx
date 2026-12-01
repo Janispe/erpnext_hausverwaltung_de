@@ -166,6 +166,7 @@ function MahnApp() {
   const [sending, setSending] = useStateApp(false);
   const submitOnce = useRefApp(window.MAHN_ADAPTER.createSubmissionGate());
   const [pastDetail, setPastDetail] = useStateApp(null);
+  const historyRequest = useRefApp(0);
   const [viewEntry, setViewEntry] = useStateApp(null); // gebuchte Mahnung im Editor (gesperrt)
 
   // Vorlagen-Variablen initialisieren (frist_tage, mahngebuehr, kontonummer, generisch)
@@ -236,6 +237,8 @@ function MahnApp() {
     setMahndatum(M.TODAY); setKanal("Brief");
     setEmailRecipients([]);
     initVariablen(v);
+    historyRequest.current += 1;
+    setPastDetail(null);
     setViewEntry(null);
   };
 
@@ -431,14 +434,16 @@ function MahnApp() {
   }, setSending);
 
   const openHistory = async (entry) => {
+    const request = ++historyRequest.current;
     try {
       const detail = await window.MAHN_ACTIONS?.getDunningDetail(entry.beleg);
+      if (request !== historyRequest.current) return;
       if (detail) {
         mieter.historie = mieter.historie.map((item) => item.beleg === detail.beleg ? detail : item);
       }
       setPastDetail(detail || entry);
     } catch (e) {
-      setToast("Versandstatus konnte nicht geladen werden: " + e.message);
+      if (request === historyRequest.current) setToast("Versandstatus konnte nicht geladen werden: " + e.message);
     }
   };
 
@@ -522,7 +527,11 @@ function MahnApp() {
           <div className="mh-tenant-main">
             <div className="mh-tenant-kicker">Mahnempfänger</div>
             <div className="mh-tenant-row">
-              <select className="mh-tenant-select" value={mieterId} disabled={locked || sending} onChange={(e) => setMieterId(e.target.value)}>
+              <select className="mh-tenant-select" value={mieterId} disabled={locked || sending} onChange={(e) => {
+                historyRequest.current += 1;
+                setPastDetail(null);
+                setMieterId(e.target.value);
+              }}>
                 {M.mieter.map((m) => (
                   <option key={m.id} value={m.id}>{m.name} · {m.einheit || m.id}</option>
                 ))}

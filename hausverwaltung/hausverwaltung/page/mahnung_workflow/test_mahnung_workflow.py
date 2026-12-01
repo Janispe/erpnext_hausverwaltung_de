@@ -6,6 +6,8 @@ import frappe
 from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.email.doctype.email_queue import email_queue as email_queue_module
 from frappe.email.doctype.email_queue.email_queue import EmailQueue, SendMailContext
+from frappe.model.base_document import get_controller
+from frappe.utils import add_days, nowdate
 
 from hausverwaltung.hausverwaltung.overrides import test_payment_dimensions_integration as payment_tests
 from hausverwaltung.hausverwaltung.page.mahnung_workflow import mahnung_workflow
@@ -300,14 +302,18 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		other = payment_tests.fixture(auto_customer=True)[-1]
 		self.assertNotEqual(customer, other.kunde)
 		foreign = "other-contract@example.invalid"
-		self._contact([foreign], self.contract, other)
-		frappe.db.set_value("Customer", other.kunde, "email_id", foreign)
+		shared_contact = self._contact([foreign], self.contract, other)
+		frappe.db.set_value("Customer", customer, {
+			"customer_primary_contact": shared_contact.name, "email_id": foreign,
+		})
+		other_email = "other-exclusive@example.invalid"
+		self._contact([other_email], other)
 		self._contact(["first@example.invalid", "second@example.invalid", "unselected@example.invalid"], self.contract)
 		selected = ["first@example.invalid", "second@example.invalid"]
 
 		options = mahnung_workflow._build_mieter(customer)
 		self.assertEqual(options["email_recipients"], [*selected, "unselected@example.invalid"])
-		self.assertEqual(mahnung_workflow._customer_email_recipients(other.kunde), ([foreign], None))
+		self.assertEqual(mahnung_workflow._customer_email_recipients(other.kunde), ([other_email], None))
 		with self.assertRaisesRegex(frappe.ValidationError, "passt nicht mehr zum Mietvertrag"):
 			mahnung_workflow.create_dunning(**args, email_recipients=[selected[0], foreign])
 		with self.assertRaisesRegex(frappe.ValidationError, "mindestens eine E-Mail-Adresse"):
@@ -334,6 +340,10 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		queue = frappe.get_doc("Email Queue", result["email_queue"])
 		self.assertEqual({row.recipient for row in queue.recipients}, set(selected))
 		self.assertEqual(self._queue_names(dunning), [queue.name])
+		doc.hv_dispatch = None
+		with self.assertRaisesRegex(frappe.ValidationError, "E-Mail-Versand läuft noch"):
+			doc.cancel()
+		self.assertEqual(frappe.db.get_value("Dunning", dunning, "docstatus"), 1)
 
 		# Core transitions and per-recipient evidence, with a fake SMTP session.
 		session = MagicMock()
@@ -361,6 +371,12 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 			self.assertEqual(history["status"], "E-Mail-Versand fehlgeschlagen")
 			self.assertEqual(history["email_sent_to"], [first])
 			self.assertTrue(history["can_retry_email"])
+			aged = add_days(nowdate(), -45)
+			frappe.db.set_value("Email Queue", queue.name, "creation", aged)
+			frappe.db.set_value("Email Queue Recipient", {"parent": queue.name}, "creation", aged)
+			get_controller("Email Queue").clear_old_logs(days=30)
+			self.assertEqual(self._queue_names(dunning), [queue.name])
+			self.assertEqual(mahnung_workflow.get_dunning_detail(dunning)["email_sent_to"], [first])
 			for _ in range(2):
 				self.assertEqual(mahnung_workflow.retry_dunning_email(dunning)["status"], "E-Mail eingereiht")
 			session.sendmail.side_effect = None
@@ -378,7 +394,9 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 
 		# Frappe periodically removes the queue; its Communication retains the final evidence.
 		self.assertEqual(frappe.db.get_value("Communication", queue.communication, "delivery_status"), "Sent")
-		frappe.db.delete("Email Queue", {"name": queue.name})
+		get_controller("Email Queue").clear_old_logs(days=30)
+		self.assertEqual(self._queue_names(dunning), [])
+		self.assertFalse(frappe.db.exists("Email Queue Recipient", {"parent": queue.name}))
 		archived = mahnung_workflow.get_dunning_detail(dunning)
 		self.assertEqual(archived["status"], "E-Mail versendet")
 		self.assertEqual(archived["email_sent_to"], selected)

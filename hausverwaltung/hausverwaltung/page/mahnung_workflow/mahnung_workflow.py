@@ -748,11 +748,12 @@ def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
             "mieter": ["in", contact_names],
         }, pluck="mieter"))
 
-    values = [frappe.db.get_value("Customer", customer, "email_id")]
-    if contacts - shared:
-        values.extend(frappe.get_all("Contact Email", filters={
-            "parent": ["in", list(contacts - shared)], "parenttype": "Contact", "parentfield": "email_ids",
-        }, pluck="email_id"))
+    # Customer.email_id is a cached copy of the primary Contact address.
+    # Resolve from the actual source so that shared Contacts cannot re-enter here.
+    eligible = contacts - shared
+    values = frappe.get_all("Contact Email", filters={
+        "parent": ["in", sorted(eligible)], "parenttype": "Contact", "parentfield": "email_ids",
+    }, pluck="email_id") if eligible else []
     recipients = set()
     for value in values:
         address = (value or "").strip()
@@ -761,8 +762,8 @@ def _customer_email_recipients(customer: str) -> tuple[list[str], str | None]:
     if recipients:
         return sorted(recipients), None
     if shared:
-        return [], _("Keine gültige vertragsbezogene Adresse. Adressen gemeinsam verknüpfter Kontakte sind nur über den Vertragskunden auswählbar.")
-    return [], _("Beim Vertragskunden und seinen Kontakten fehlt eine gültige E-Mail-Adresse.")
+        return [], _("Keine gültige vertragsbezogene Adresse. Die gemeinsam verknüpften Kontakte sind mehreren Vertragskunden zugeordnet.")
+    return [], _("Bei den Kontakten des Vertragskunden fehlt eine gültige E-Mail-Adresse.")
 
 
 def _confirmed_email_recipients(customer: str, selected: str | list | None) -> list[str]:
@@ -813,7 +814,7 @@ def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes):
     })
     communication.flags.skip_add_signature = True
     communication.insert(ignore_permissions=True)
-    queue_doc.db_set("communication", communication.name)
+    queue_doc.db_set({"communication": communication.name, "hv_dunning_dispatch": 1})
     return queue_doc
 
 
@@ -909,6 +910,18 @@ def retry_dunning_email(dunning: str) -> dict:
 
 
 
+def validate_dunning_dispatch_can_cancel(doc, method=None) -> None:
+    stored = frappe.db.get_value("Dunning", doc.name, "hv_dispatch", for_update=True)
+    dispatch = frappe.parse_json(stored or "{}")
+    queue = _dispatch_queue(doc, dispatch, for_update=True)
+    if not queue:
+        return
+    if queue.is_to_be_sent() or queue.status == "Sending":
+        frappe.throw(_("Der E-Mail-Versand läuft noch. Bitte prüfen Sie zuerst den Versandstatus."))
+    # Cancellation makes a failed queue ineligible for guided retry.
+    queue.db_set("hv_dunning_dispatch", 0)
+
+
 @frappe.whitelist()
 def cancel_dunning(dunning: str) -> dict:
     """Cancel a submitted Dunning from the guided Mahnung editor."""
@@ -922,9 +935,6 @@ def cancel_dunning(dunning: str) -> dict:
     if doc.docstatus != 1:
         frappe.throw(_("Nur gebuchte Mahnungen können storniert werden."))
 
-    queue = _dispatch_queue(doc, frappe.parse_json(doc.get("hv_dispatch") or "{}"), for_update=True)
-    if queue and queue.status in {"Not Sent", "Sending", "Partially Sent"}:
-        frappe.throw(_("Der E-Mail-Versand läuft noch. Bitte prüfen Sie zuerst den Versandstatus."))
     fee_invoice = doc.get("hv_dunning_fee_sales_invoice")
     doc.cancel()
     doc.reload()
