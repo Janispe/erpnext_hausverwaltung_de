@@ -1043,6 +1043,25 @@ test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswah
 	const account = page.locator(".mh-var-grid .mh-field", { hasText: "Empfänger-IBAN" }).locator("input");
 	const draftButton = () => page.getByRole("button", { name: "Als Draft speichern" });
 	const recommendation = () => page.getByRole("button", { name: /Vorschlag übernehmen/ });
+	const tenant = page.locator(".mh-tenant-select");
+	const frame = page.getByTitle("Vorschau des Mahnungsschreibens");
+	const previewRoute = "**/api/method/**.render_dunning_preview_pdf";
+	const waitForPreview = (fixture) => page.waitForResponse((response) =>
+		response.url().endsWith(".render_dunning_preview_pdf")
+		&& (response.request().postData() || "").includes(fixture.sales_invoice), { timeout: 15_000 });
+	const visiblePdfText = async () => {
+		await expect(frame).toBeVisible();
+		const bytes = await frame.evaluate(async (element) =>
+			Array.from(new Uint8Array(await (await fetch(element.src)).arrayBuffer())));
+		return pdfText(Buffer.from(bytes).toString("base64"));
+	};
+	const chooseAndCheckPdf = async (fixture, choice, text) => {
+		const response = waitForPreview(fixture);
+		await letter().selectOption(choice);
+		const result = await response;
+		expect(result.ok(), (await result.json()).exception).toBe(true);
+		expect(await visiblePdfText()).toContain(text);
+	};
 	const captureLetterChoice = async (filename) => {
 		await letter().evaluate((select) => select.closest(".mh-field").scrollIntoView({ block: "center" }));
 		await page.screenshot({ path: testInfo.outputPath(filename) });
@@ -1094,9 +1113,49 @@ frappe.db.commit()`);
 		await expect(page.getByText(/vollständig offen und die Monatsmiete/)).toBeVisible();
 		await expect(recommendation()).toContainText(standard.serienbrief_vorlage);
 		await expect(draftButton()).toBeDisabled();
-		await recommendation().click();
-		await expect(letter()).toHaveValue(standard.serienbrief_vorlage);
+		await expect(frame).toHaveCount(0);
+		await expect(letter().locator('option[value=""]')).toContainText(standard.serienbrief_vorlage);
+		await chooseAndCheckPdf(standard, "", "Briefvariante-0");
+		await chooseAndCheckPdf(standard, partial.serienbrief_vorlage, "Briefvariante-1");
+		await chooseAndCheckPdf(standard, "", "Briefvariante-0");
 		await expect(draftButton()).toBeEnabled();
+
+		await page.goto("/app/mahnung-workflow");
+		await tenant.selectOption(standard.customer);
+		await page.evaluate(() => {
+			const actions = window.MAHN_ACTIONS;
+			const render = actions.previewDunning.bind(actions);
+			// Hold the real server result before it is delivered to the first editor.
+			actions.previewDunning = async (payload) => {
+				actions.previewDunning = render;
+				const result = await render(payload);
+				await new Promise((resolve) => { window.releaseDunningPreview = resolve; });
+				return result;
+			};
+		});
+		const delayedResponse = waitForPreview(standard);
+		try {
+			await letter().selectOption("");
+			await expect(page.getByText("PDF wird erzeugt …")).toBeVisible();
+			const previousResult = await delayedResponse;
+			expect(previousResult.ok()).toBe(true);
+			expect(pdfText((await previousResult.json()).message.pdf_base64)).toContain("Briefvariante-0");
+			await page.waitForFunction(() => typeof window.releaseDunningPreview === "function");
+			await tenant.selectOption(partial.customer);
+			await expect(letter()).toHaveValue("__choose__");
+			await expect(frame).toHaveCount(0);
+			await expect(page.getByText("Bitte eine Serienbriefvorlage für die Vorschau auswählen.")).toBeVisible();
+			await page.route(previewRoute, (route) => route.fulfill({ json: { message: {} } }), { times: 1 });
+			await letter().selectOption("");
+			await expect(page.getByText(/Die PDF-Vorschau konnte nicht geladen werden/)).toBeVisible();
+			await chooseAndCheckPdf(partial, partial.serienbrief_vorlage, "Briefvariante-1");
+		} finally {
+			await page.evaluate(async () => {
+				window.releaseDunningPreview?.();
+				await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+			});
+		}
+		expect(await visiblePdfText()).toContain("Briefvariante-1");
 
 		await chooseInvoices(fixtures);
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(standard.customer);
@@ -1117,7 +1176,7 @@ frappe.db.commit()`);
 			response.url().includes("mahnung_workflow.render_dunning_preview_pdf")
 			&& (response.request().postData() || "").includes("HV104-Fallwert"), { timeout: 15_000 });
 		await expect(letter().locator('option[value=""]')).toContainText(standard.serienbrief_vorlage);
-		await letter().selectOption(standard.serienbrief_vorlage);
+		await letter().selectOption("");
 		await expect(account).toHaveValue("TEST-IBAN-STANDARD");
 		await page.locator(".mh-var-grid .mh-field", { hasText: "Ansprechpartner" }).locator("input").fill("HV104-Fallwert");
 		const previewResult = await previewResponse;
