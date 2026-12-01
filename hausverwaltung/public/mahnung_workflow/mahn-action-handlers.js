@@ -35,7 +35,7 @@
   window.MAHN_ACTIONS = {
     async createDunning(payload) {
       const vorlage = window.MAHNUNG?.vorlageByKey?.[payload.vorlageKey] || {};
-      const dunningType = vorlage.dunning_type || payload.dunning_type || payload.vorlageKey;
+      const dunningType = payload.dunningType || vorlage.dunning_type || payload.vorlageKey;
       const res = await frappe.call({
         method: `${METHOD}.create_dunning`,
         args: {
@@ -47,7 +47,7 @@
           zinssatz: payload.zinssatz,
           zinsen_aktiv: payload.zinsenAktiv ? 1 : 0,
           kanal: payload.kanal,
-          serienbrief_vorlage: vorlage.serienbrief_vorlage || null,
+          serienbrief_vorlage: payload.serienbriefVorlage || null,
           serienbrief_werte: serializeSerienbriefWerte(payload),
           finalize: payload.finalize === false ? 0 : 1,
         },

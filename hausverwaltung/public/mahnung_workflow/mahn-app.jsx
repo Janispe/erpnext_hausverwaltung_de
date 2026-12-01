@@ -1,3 +1,4 @@
+import { currentDunningSelection, nextDunningCase, dunningOverview } from "../js/dunning_selection.mjs";
 // mahn-app.jsx — Editor für das Mahnung-(Dunning-)Objekt.
 // Links: Felder · Rechts: Live-A4-Brief. Layout über Tweaks umschaltbar.
 
@@ -53,6 +54,15 @@ function EditableBlockMH({ label, value, onChange, hint, locked }) {
 function MahnApp() {
   const [t, setTweak] = useMHTweaks(MH_TWEAK_DEFAULTS);
   const M = window.MAHNUNG;
+  const query = new URLSearchParams(location.search);
+  const run = query.has("run") ? currentDunningSelection(query, sessionStorage) : null;
+  const advanceCase = () => { window.location.href = run ? nextDunningCase(query, sessionStorage) : dunningOverview; };
+  const lastCase = run && run.index + 1 === run.cases.length;
+  const caseNavigation = run && (
+    <button className="mk-btn mk-btn-ghost" onClick={advanceCase}>
+      Fall {run.index + 1} von {run.cases.length} überspringen
+    </button>
+  );
 
   if (!M?.mieter?.length) {
     return (
@@ -67,6 +77,7 @@ function MahnApp() {
           <div className="mh-card">
             <strong>Keine mahnfähigen Mieter gefunden.</strong>
             <p className="mh-empty-hint">Für die aktuelle Auswahl wurden keine offenen Forderungen gefunden.</p>
+            {caseNavigation}
           </div>
         </main>
       </div>
@@ -97,21 +108,13 @@ function MahnApp() {
     const p = new URLSearchParams(location.search).get("party");
     return M.mieter.find((m) => m.id === p)?.id || M.mieter[0].id;
   }, []);
-  const initialInvoices = useMemoApp(() => {
-    const raw = new URLSearchParams(location.search).get("invoices") || "";
-    return new Set(raw.split(",").map((v) => decodeURIComponent(v.trim())).filter(Boolean));
-  }, []);
+  const initialInvoices = useMemoApp(() => window.MAHN_ADAPTER.invoiceSelectionFromUrl(location.search), []);
 
   const [mieterId, setMieterId] = useStateApp(initialId);
   const mieter = useMemoApp(() => M.mieter.find((m) => m.id === mieterId), [mieterId]);
-  const selectedPostenFor = (m, useUrlSelection = false) => {
-    const all = (m?.posten || []).map((p) => p.beleg);
-    if (!useUrlSelection || m.id !== initialId || !initialInvoices.size) return new Set(all);
-
-    const available = new Set(all);
-    const fromUrl = [...initialInvoices].filter((name) => available.has(name));
-    return new Set(fromUrl.length ? fromUrl : all);
-  };
+  const selectedPostenFor = (m, useUrlSelection = false) => window.MAHN_ADAPTER.selectedOpenInvoices(
+    m?.posten, useUrlSelection && m.id === initialId ? initialInvoices : null
+  );
   const invoiceRemarksFor = (m) => Object.fromEntries(
     (m?.posten || []).map((p) => [p.beleg, p.bez || ""])
   );
@@ -131,12 +134,18 @@ function MahnApp() {
   // alle Vorlagen + Lookup (Standard zuerst, eigene danach)
   const alleVorlagen = useMemoApp(() => [...M.vorlagen, ...customVorlagen], [customVorlagen]);
   const vorlageMap = useMemoApp(() => Object.fromEntries(alleVorlagen.map((v) => [v.key, v])), [alleVorlagen]);
-  const vorlage = vorlageMap[vorlageKey] || M.vorlagen[0];
+  const stage = vorlageMap[vorlageKey] || M.vorlagen[0];
+  const [letterName, setLetterName] = useStateApp(null);
+  const letters = M.briefvorlagen || [];
+  const withLetter = (v, name) => window.MAHN_ADAPTER.stageWithLetter(v, letters.find((letter) => letter.name === name));
+  const vorlage = withLetter(stage, letterName);
+  const letterOverride = letterName === null || (letterName === "" && !stage.custom) ? null : vorlage.serienbrief_vorlage;
 
   const [mahndatum, setMahndatum] = useStateApp(M.TODAY);
   const [kanal, setKanal] = useStateApp("Brief");
   const [selected, setSelected] = useStateApp(() => selectedPostenFor(mieter, true));
   const recommendation = useMemoApp(() => recommendationFor(mieter, selected), [mieter, selected]);
+  const letterRecommendation = window.MAHN_ADAPTER.letterRecommendationFor(mieter, selected, M.briefregeln || {});
   const [invoiceRemarks, setInvoiceRemarks] = useStateApp(() => invoiceRemarksFor(mieter));
   const [gebuehr, setGebuehr] = useStateApp(vorlage.gebuehr);
   const [zinsenAktiv, setZinsenAktiv] = useStateApp(vorlage.zinsen);
@@ -220,6 +229,7 @@ function MahnApp() {
     const selection = selectedPostenFor(m, !!options.useUrlSelection);
     const empf = recommendationFor(m, selection).vorlageKey;
     setAutomaticVorlage(true);
+    setLetterName(null);
     setVorlageKey(empf);
     setSelected(selection);
     setInvoiceRemarks(invoiceRemarksFor(m));
@@ -238,7 +248,7 @@ function MahnApp() {
 
   // Gebuchte Mahnung in der großen Seite öffnen → gesperrte Ansicht
   const openInEditor = (entry) => {
-    applyVorlage(entry.vorlageKey);
+    applyVorlage(entry.vorlageKey, { letter: entry.serienbrief_vorlage || "" });
     setMahndatum(entry.datum);
     const days = Math.max(1, Math.round((new Date(entry.frist) - new Date(entry.datum)) / 86400000));
     setFristTage(days);
@@ -256,14 +266,24 @@ function MahnApp() {
   };
 
   // Vorlagenwechsel → Textbausteine + Gebühr/Zinsen laden (Mieter bleibt)
-  const applyVorlage = (key, { manual = true } = {}) => {
+  const applyVorlage = (key, { manual = true, letter = letterName } = {}) => {
     setAutomaticVorlage(!manual);
     setVorlageKey(key);
-    const v = vorlageMap[key] || M.vorlageByKey[key];
-    if (!v) return;
+    const newStage = vorlageMap[key] || M.vorlageByKey[key];
+    if (!newStage) return;
+    const v = withLetter(newStage, letter);
+    setLetterName(letter);
     setBetreff(v.betreff); setEinleitung(v.einleitung); setSchluss(v.schluss);
     setGebuehr(v.gebuehr); setZinsenAktiv(v.zinsen);
     initVariablen(v);
+  };
+
+  const chooseLetter = (name) => {
+    setLetterName(name);
+    const v = withLetter(stage, name);
+    const assignment = (v.variablenbelegungen || []).find((a) => a.is_default);
+    setVariablenbelegung(assignment?.label || "");
+    applyVariablenbelegung(v, assignment);
   };
 
   useEffectApp(() => {
@@ -277,10 +297,11 @@ function MahnApp() {
     const name = (window.prompt("Name der neuen Vorlage:", "Eigene Vorlage " + (customVorlagen.length + 1)) || "").trim();
     if (!name) return;
     const key = "custom_" + Date.now();
-    const neu = { key, label: name, custom: true, stufe_nr: null, ton: "frei",
+    const neu = { key, label: name, custom: true, dunning_type: stage.dunning_type, serienbrief_vorlage: vorlage.serienbrief_vorlage, stufe_nr: stage.stufe_nr, ton: "frei",
       gebuehr, zinsen: zinsenAktiv, betreff, einleitung, schluss,
       variablen: vorlage.variablen || [], variablenbelegungen: vorlage.variablenbelegungen || [] };
     setCustomVorlagen((arr) => [...arr, neu]);
+    setLetterName("");
     setAutomaticVorlage(false);
     setVorlageKey(key);
     setToast(`Vorlage „${name}" gespeichert`);
@@ -370,7 +391,8 @@ function MahnApp() {
   const letterData = {
     mieter, vorlageLabel: vorlage.label,
     dunningType: vorlage.dunning_type,
-    serienbriefVorlage: vorlage.serienbrief_vorlage,
+    serienbriefVorlage: letterName === null ? null : vorlage.serienbrief_vorlage,
+    letterOverride,
     dunning: locked ? viewEntry.beleg : null,
     mahndatum, frist, kanal, anrede, betreff, einleitung, schluss,
     fristTage,
@@ -385,6 +407,7 @@ function MahnApp() {
   // ── Dunning-Draft anlegen ──
   const doSend = (options = {}) => submitOnce.current(async () => {
     if (posten.length === 0) { setToast("Bitte mindestens einen Posten auswählen."); return; }
+    if (letterName === null) { setToast("Bitte eine Briefvorlage auswählen."); return; }
     const finalize = options.finalize !== false;
 
     // Produktions-Bridge: existiert window.MAHN_ACTIONS (Frappe-Page), echte
@@ -392,7 +415,7 @@ function MahnApp() {
     if (window.MAHN_ACTIONS && window.MAHN_ACTIONS.createDunning) {
       try {
         const r = await window.MAHN_ACTIONS.createDunning({
-          party: mieter.id, vorlageKey, tpl_id: vorlage.tpl_id,
+          party: mieter.id, vorlageKey, dunningType: vorlage.dunning_type, serienbriefVorlage: letterOverride,
           mahndatum, fristTage, kanal,
           belege: posten.map((p) => p.beleg),
           mahngebuehr: gebuehr, zinssatz, zinsenAktiv,
@@ -457,6 +480,8 @@ function MahnApp() {
   const layoutClass =
     t.layout === "Brief links" ? "is-letter-left" :
     t.layout === "Gestapelt" ? "is-stacked" : "is-letter-right";
+  const canCreate = !locked && !sending && letterName !== null && posten.length > 0;
+  const canFinalize = canCreate && !!vorlage.serienbrief_vorlage;
 
   return (
     <div className={`mk-app mh-app ${t.papier ? "is-papier" : ""} is-${t.density}`}>
@@ -467,14 +492,15 @@ function MahnApp() {
           <span className="mk-crumb">Hausverwaltung · Forderungsmanagement</span>
         </div>
         <div className="mk-topbar-actions">
+          {sending ? null : caseNavigation}
           <a className="mk-btn mk-btn-ghost" href="/app/op-workflow?view=mahnwesen">← Mahnwesen</a>
           <a className="mk-btn mk-btn-ghost" href={`/app/mieterkonto-workflow?customer=${encodeURIComponent(mieter.id)}`}>Mieterkonto</a>
           <button
             className="mk-btn mk-btn-ghost"
             onClick={() => window.MAHN_PREVIEW_PRINT ? window.MAHN_PREVIEW_PRINT() : window.print()}
           >Drucken</button>
-          <button className="mk-btn" onClick={() => doSend({ finalize: false })} disabled={locked || sending}>Als Draft speichern</button>
-          <button className="mk-btn mk-btn-primary" onClick={() => doSend()} disabled={locked || sending}>
+          <button className="mk-btn" onClick={() => doSend({ finalize: false })} disabled={!canCreate}>Als Draft speichern</button>
+          <button className="mk-btn mk-btn-primary" onClick={() => doSend()} disabled={!canFinalize}>
             {sending ? "Wird erstellt …" : kanal.includes("E-Mail") ? "Erstellen & E-Mail einreihen" : "Erstellen & PDF erzeugen"}
           </button>
         </div>
@@ -545,12 +571,12 @@ function MahnApp() {
                     <button type="button" className="mh-add-btn" onClick={saveAsVorlage}>＋ Als Vorlage sichern</button>
                   </div>
                 )} />
-              <FieldMH label={'Vorlage wählen · Bibliothek › Kategorie „Mahnungen"'} full
-                hint={`Empfohlen für die Auswahl nach Stufe M${recommendation.mahnstufe}: „${M.vorlageByKey[recommendation.vorlageKey]?.label || ""}". Alle Vorlagen stammen aus dem Serienbrief-Modul.`}>
+              <FieldMH label="Mahnstufe" full
+                hint={`Empfehlung für die gewählten Posten: ${M.vorlageByKey[recommendation.vorlageKey]?.label || "–"}`}>
                 <div className="mh-vorlage-pick">
                   <select className="mh-vorlage-select" value={vorlageKey} disabled={locked}
                     onChange={(e) => applyVorlage(e.target.value)}>
-                    <optgroup label="Kategorie · Mahnungen">
+                    <optgroup label="Mahnstufen">
                       {M.vorlagen.map((v) => (
                         <option key={v.key} value={v.key}>
                           {v.label}{recommendation.vorlageKey === v.key ? "  ★ empfohlen" : ""}
@@ -580,6 +606,26 @@ function MahnApp() {
                   <span>{vorlage.gebuehr > 0 ? `${fmtEUR_mh(vorlage.gebuehr)} Gebühr` : "keine Gebühr"}{vorlage.zinsen ? " · Verzugszinsen" : ""}</span>
                   {vorlage.custom && <span className="is-custom">eigene Vorlage</span>}
                 </div>
+              </FieldMH>
+              <FieldMH label="Briefvorlage für diesen Fall" full hint={!locked && letterRecommendation.hint}>
+                {locked ? (
+                  <div className="mh-locked-val">{letterData.serienbriefVorlage || "Standard der Mahnstufe"}</div>
+                ) : (
+                  <>
+                    <select className="mh-input" aria-label="Briefvorlage für diesen Fall" value={letterName ?? "__choose__"}
+                      onChange={(e) => chooseLetter(e.target.value)}>
+                      <option value="__choose__" disabled>Briefvorlage wählen</option>
+                      <option value="">{stage.serienbrief_vorlage ? `Standard der Mahnstufe · ${stage.serienbrief_vorlage}` : "Ohne Briefvorlage (nur Entwurf)"}</option>
+                      {letters.map((letter) => <option key={letter.name} value={letter.name}>{letter.name}</option>)}
+                    </select>
+                    {letterRecommendation.name && (
+                      <button type="button" className="mh-mini-btn" disabled={vorlage.serienbrief_vorlage === letterRecommendation.name && letterName !== null}
+                        onClick={() => chooseLetter(letterRecommendation.name)}>
+                        Vorschlag übernehmen · {letterRecommendation.name}
+                      </button>
+                    )}
+                  </>
+                )}
               </FieldMH>
               <div className="mh-field-row">
                 <FieldMH label="Mahndatum">
@@ -787,7 +833,7 @@ function MahnApp() {
               Ansicht schließen
             </button>
           ) : (
-            <button className="mk-btn mk-btn-primary mh-actionbar-cta" onClick={() => doSend()} disabled={sending}>
+            <button className="mk-btn mk-btn-primary mh-actionbar-cta" onClick={() => doSend()} disabled={!canFinalize}>
               {sending ? "Wird erstellt …" : kanal.includes("E-Mail") ? `${vorlage.label} erstellen & E-Mail einreihen →` : `${vorlage.label} erstellen & PDF erzeugen →`}
             </button>
           )}
@@ -808,7 +854,7 @@ function MahnApp() {
       </MHTweaksPanel>
 
       {toast && <ToastMH message={toast} onClose={() => setToast(null)} />}
-      {sent && <SentOverlayMH data={sent} onClose={() => setSent(null)} />}
+      {sent && <SentOverlayMH data={sent} onClose={() => setSent(null)} onNext={advanceCase} nextLabel={run && !lastCase ? "Nächster Vertrag" : "Zum Mahnwesen"} />}
       {pastDetail && (
         <PastDunningOverlayMH
           entry={pastDetail}
@@ -816,7 +862,7 @@ function MahnApp() {
           onClose={() => setPastDetail(null)}
           onOpenFull={openInEditor}
           onReuse={(entry) => {
-            applyVorlage(entry.vorlageKey);
+            applyVorlage(entry.vorlageKey, { letter: entry.serienbrief_vorlage || "" });
             const valid = new Set(mieter.posten.map((p) => p.beleg));
             setSelected(new Set(entry.belege.map((b) => b.beleg).filter((b) => valid.has(b))));
             setPastDetail(null);

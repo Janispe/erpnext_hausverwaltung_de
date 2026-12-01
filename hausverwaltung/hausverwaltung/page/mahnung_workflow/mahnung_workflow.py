@@ -10,13 +10,16 @@ from __future__ import annotations
 import base64
 import json
 import re
+from math import isclose
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, cint, date_diff, flt, nowdate
+from frappe.utils import add_days, cint, date_diff, flt, getdate, nowdate
 
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
+    _parse_variable_values,
     _resolve_dunning_type,
+    _serienbrief_vorlage_for_dunning_type,
     _submitted_dunning_count,
 )
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
@@ -32,6 +35,11 @@ from hausverwaltung.hausverwaltung.utils.serienbrief_print import (
 
 INVOICE_REMARKS_VARIABLE = "rechnungsbemerkung_statt_nummer"
 INVOICE_REMARKS_TEMPLATE = "Dunning - Miete - Mahnung (alle Stufen)"
+LETTER_RULE_FIELDS = {
+    "standard": "mahnung_brief_standard",
+    "teilzahlung": "mahnung_brief_teilzahlung",
+    "staffelmiete": "mahnung_brief_staffelmiete",
+}
 
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -60,8 +68,10 @@ def get_dunning_context(party: str | None = None) -> dict:
     vorlagen = _load_vorlagen()
 
     # ─── Mahnreife Kunden + Posten ─────────────────────────────────────────
+    briefvorlagen = _load_briefvorlagen()
+    briefregeln = _load_briefregeln(briefvorlagen)
     customers = [party] if party else _mahnreife_customers()
-    mieter = [_build_mieter(c) for c in customers]
+    mieter = [_build_mieter(c, with_letter_evidence=bool(briefregeln)) for c in customers]
 
     return {
         "today": nowdate(),
@@ -69,6 +79,8 @@ def get_dunning_context(party: str | None = None) -> dict:
         "absender": _absender(),
         "mieter": [m for m in mieter if m],
         "vorlagen": vorlagen,
+        "briefvorlagen": briefvorlagen,
+        "briefregeln": briefregeln,
     }
 
 
@@ -107,7 +119,7 @@ def _absender() -> dict:
 
 
 def _serienbrief_variable_metadata(template_name: str | None) -> dict[str, dict]:
-    """Return declared types and descriptions for a Serienbrief template."""
+    """Return declared fields and their default values for a Serienbrief template."""
     if not template_name:
         return {}
     try:
@@ -115,6 +127,7 @@ def _serienbrief_variable_metadata(template_name: str | None) -> dict[str, dict]
     except frappe.DoesNotExistError:
         return {}
 
+    defaults = _parse_variable_values(template.get("variablen_werte"))
     metadata = {}
     for variable in template.get("variables") or []:
         raw_name = (variable.get("variable") or variable.get("label") or "").strip()
@@ -125,10 +138,13 @@ def _serienbrief_variable_metadata(template_name: str | None) -> dict[str, dict]
         if variable_type == "Bool":
             description = re.sub(r"^\s*1\s*=", "Wahr =", description)
             description = re.sub(r"^\s*0\s*=", "Falsch =", description)
-        metadata[frappe.scrub(raw_name)] = {
+        name = frappe.scrub(raw_name)
+        default = defaults.get(name)
+        metadata[name] = {
             "label": variable.get("label") or raw_name,
             "type": variable_type,
             "desc": description,
+            "default": default.get("value") if isinstance(default, dict) else default,
         }
     return metadata
 
@@ -173,6 +189,119 @@ def _serienbrief_variable_assignments(template_name: str | None) -> list[dict]:
     return assignments
 
 
+def _load_briefvorlagen() -> list[dict]:
+    """Only templates accessible to this user that explicitly render a Dunning."""
+    if not frappe.db.exists("DocType", "Serienbrief Vorlage") or not frappe.has_permission("Serienbrief Vorlage", "read"):
+        return []
+    names = frappe.get_list(
+        "Serienbrief Vorlage", filters={"haupt_verteil_objekt": "Dunning"},
+        pluck="name", order_by="name asc", limit_page_length=0,
+    )
+    letters = []
+    for name in names:
+        fields = []
+        for variable, metadata in _serienbrief_variable_metadata(name).items():
+            if metadata["type"] not in {"Bool", "Datum", "String", "Text", "Zahl"}:
+                continue
+            fields.append({"name": variable, **metadata})
+        letters.append({"name": name, "variablen": fields, "variablenbelegungen": _serienbrief_variable_assignments(name)})
+    return letters
+
+
+def _validate_letter_choice(template_name: str | None, dunning_type: str | None) -> None:
+    if not template_name:
+        return
+    template = frappe.get_doc("Serienbrief Vorlage", template_name)
+    template.check_permission("read")
+    if template.get("haupt_verteil_objekt") == "Dunning":
+        return
+    # A legacy, untyped template explicitly linked on the stage is still supported.
+    if not template.get("haupt_verteil_objekt") and dunning_type and (
+        frappe.db.has_column("Dunning Type", "hv_serienbrief_vorlage")
+        and frappe.db.get_value("Dunning Type", dunning_type, "hv_serienbrief_vorlage") == template_name
+    ):
+        return
+    frappe.throw(_("Bitte eine Serienbriefvorlage für Mahnungen auswählen."))
+
+
+def _load_briefregeln(letters: list[dict]) -> dict[str, str]:
+    if not letters:
+        return {}
+    settings = frappe.get_cached_doc("Hausverwaltung Einstellungen")
+    available = {letter["name"] for letter in letters}
+    return {
+        rule: name
+        for rule, field in LETTER_RULE_FIELDS.items()
+        if (name := settings.get(field)) in available
+    }
+
+
+def _contract_rent_type(contract, today: str) -> str | None:
+    """Only monthly rates effective within the active tenancy can establish a Staffel."""
+    cutoff = getdate(today)
+    start = getdate(contract.von) if contract.von else None
+    end = getdate(contract.bis) if contract.bis else None
+    if not start or cutoff < start or (end and cutoff > end):
+        return None
+
+    monthly = [row for row in contract.miete or [] if row.art == "Monatlich"]
+    dates = [getdate(row.von) for row in monthly if row.von and flt(row.miete) > 0]
+    if len(dates) != len(monthly):
+        return None
+    first_effective = max((date for date in dates if date <= start), default=start)
+    prices = sorted(
+        (effective_from, flt(row.miete))
+        for effective_from, row in zip(dates, monthly)
+        if effective_from >= first_effective and (not end or effective_from <= end)
+    )
+    if len({date for date, _ in prices}) != len(prices):
+        return None
+    current = [price for start, price in prices if start <= cutoff]
+    future = [price for start, price in prices if start > cutoff]
+    if not current:
+        return None
+    scheduled = [current[-1], *future]
+    if future and all(a < b for a, b in zip(scheduled, scheduled[1:])):
+        return "staffelmiete"
+    if not future and len(set(current)) == 1:
+        return "standard"
+    return None
+
+
+def _payment_evidence(customer: str, invoices: list, today: str) -> dict[str, str]:
+    """Compare the balance with active incoming Payment Entry allocations."""
+    if not invoices:
+        return {}
+    rows = frappe.get_all(
+        "Payment Ledger Entry",
+        filters={
+            "party_type": "Customer", "party": customer, "delinked": 0,
+            "voucher_type": "Payment Entry", "against_voucher_type": "Sales Invoice",
+            "against_voucher_no": ["in", [invoice.name for invoice in invoices]],
+            "posting_date": ["<=", today],
+        },
+        fields=["against_voucher_no", "account", "account_currency", "company", "amount_in_account_currency"],
+    )
+    totals = {}
+    for row in rows:
+        key = (row.against_voucher_no, row.account, row.account_currency, row.company)
+        totals[key] = totals.get(key, 0) - flt(row.amount_in_account_currency)
+
+    evidence = {}
+    for inv in invoices:
+        total = flt(inv.rounded_total or inv.grand_total)
+        outstanding = flt(inv.outstanding_amount)
+        payment = totals.get((inv.name, inv.debit_to, inv.currency, inv.company), 0)
+        difference = total - outstanding
+        if outstanding <= 0 or total <= 0:
+            continue
+        if isclose(difference, 0, abs_tol=1e-8) and isclose(payment, 0, abs_tol=1e-8):
+            evidence[inv.name] = "offen"
+        elif difference > 0 and payment > 0 and isclose(difference, payment, rel_tol=0, abs_tol=1e-8):
+            evidence[inv.name] = "teilzahlung"
+    return evidence
+
+
 def _load_vorlagen() -> list[dict]:
     """Mahn-Vorlagen aus echten ERPNext ``Dunning Type``-Datensätzen."""
     fields = ["name", "dunning_type", "dunning_fee", "rate_of_interest"]
@@ -198,6 +327,10 @@ def _load_vorlagen() -> list[dict]:
             },
             {"name": "kontonummer", "type": "String", "default": _absender().get("iban") or "", "desc": "Empfänger-IBAN"},
         ]
+        for field in variablen:
+            default = variable_metadata.get(field["name"], {}).get("default")
+            if default is not None:
+                field["default"] = default
         werte_rows = []
         if has_serienbrief_werte:
             try:
@@ -233,7 +366,7 @@ def _load_vorlagen() -> list[dict]:
                     "name": variable,
                     "label": metadata.get("label") or variable,
                     "type": metadata.get("type") or "String",
-                    "default": "",
+                    "default": metadata["default"] if metadata["default"] is not None else "",
                     "desc": metadata.get("desc") or variable,
                 }
             )
@@ -303,18 +436,21 @@ def _mahnreife_customers() -> list[str]:
     return [r.customer for r in rows]
 
 
-def _build_mieter(customer: str) -> dict | None:
+def _build_mieter(customer: str, *, with_letter_evidence: bool = False) -> dict | None:
     """Baut einen Mieter-Eintrag inkl. überfälliger Posten + Mahnhistorie."""
     if not customer:
         return None
     cust = frappe.get_doc("Customer", customer)
     cust.check_permission("read")
 
+    today = nowdate()
+    fields = ["name", "posting_date", "due_date", "grand_total", "outstanding_amount", "remarks"]
+    if with_letter_evidence:
+        fields.extend(["rounded_total", "debit_to", "currency", "company"])
     invoices = frappe.get_list(
         "Sales Invoice",
-        filters={"customer": customer, "docstatus": 1, "outstanding_amount": [">", 0], "due_date": ["<", nowdate()]},
-        fields=["name", "posting_date", "due_date", "grand_total",
-                "outstanding_amount", "remarks"],
+        filters={"customer": customer, "docstatus": 1, "is_return": 0, "outstanding_amount": [">", 0], "due_date": ["<", today]},
+        fields=fields,
         order_by="due_date asc",
         limit_page_length=0,
     )
@@ -325,6 +461,7 @@ def _build_mieter(customer: str) -> dict | None:
             recommendations[count] = _vorlage_key_for_dunning_type(_resolve_dunning_type(min(4, count + 1)))
         except Exception:
             recommendations[count] = None
+    evidence = _payment_evidence(customer, invoices, today) if with_letter_evidence else {}
     posten = [{
         "beleg": inv.name,
         "art": "Sales Invoice",
@@ -334,9 +471,10 @@ def _build_mieter(customer: str) -> dict | None:
         "betrag": flt(inv.grand_total),
         "bezahlt": flt(inv.grand_total) - flt(inv.outstanding_amount),
         "offen": flt(inv.outstanding_amount),
-        "overdue_days": max(0, date_diff(nowdate(), inv.due_date)),
+        "overdue_days": max(0, date_diff(today, inv.due_date)),
         "mahnstufe": dunning_counts[inv.name],
         "empf_vorlage": recommendations[dunning_counts[inv.name]],
+        "brief_anlass_zahlung": evidence.get(inv.name),
     } for inv in invoices]
 
     history = frappe.get_list(
@@ -358,7 +496,7 @@ def _build_mieter(customer: str) -> dict | None:
         "name": cust.customer_name,
         "anrede": "Sehr geehrte Damen und Herren,",
         "adresse": [cust.customer_name],
-        **_tenancy_location(customer),
+        **_tenancy_location(customer, with_rent_type=with_letter_evidence),
         "kostenstelle": "",
         "email": getattr(cust, "email_id", "") or "",
         "verbrauchertyp": "gewerbe" if cust.customer_type == "Company" else "privat",
@@ -369,12 +507,17 @@ def _build_mieter(customer: str) -> dict | None:
     }
 
 
-def _tenancy_location(customer: str) -> dict:
+def _tenancy_location(customer: str, *, with_rent_type: bool = False) -> dict:
     """Readable property and unit of the Customer's one tenancy (never its IDs)."""
     contracts = frappe.get_all("Mietvertrag", filters={"kunde": customer}, fields=["name", "wohnung"], limit_page_length=2)
     if len(contracts) > 1:
         frappe.throw(_("Customer {0} ist mehreren Mietverträgen zugeordnet; die Mahnungsanschrift ist nicht eindeutig.").format(customer), frappe.ValidationError)
-    return apartment_location(contracts[0].wohnung if contracts else None)
+    location = apartment_location(contracts[0].wohnung if contracts else None)
+    if with_rent_type and contracts:
+        contract = frappe.get_doc("Mietvertrag", contracts[0].name)
+        if contract.has_permission("read") and contract.wohnung:
+            location["brief_anlass_miete"] = _contract_rent_type(contract, nowdate())
+    return location
 
 
 def _history_entry(dunning_name: str) -> dict:
@@ -403,6 +546,7 @@ def _history_entry(dunning_name: str) -> dict:
         "datum": str(doc.get("posting_date") or ""),
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
+        "serienbrief_vorlage": doc.get("hv_serienbrief_vorlage"),
         "beleg": doc.name,
         "kanal": "Brief",
         "status": "Gebucht",
@@ -457,6 +601,9 @@ def create_dunning(
     if len(customers) != 1:
         frappe.throw(_("Eine Mahnung darf nur Rechnungen eines Mieters enthalten."))
     customer = invoices[0].customer
+    if not dunning_type or not frappe.db.exists("Dunning Type", dunning_type):
+        frappe.throw(_("Bitte einen gültigen Mahnungstyp auswählen."))
+    _validate_letter_choice(serienbrief_vorlage, dunning_type)
     email_recipients = _customer_email_recipients(customer) if "E-Mail" in (kanal or "") else []
     if "E-Mail" in (kanal or "") and not email_recipients:
         frappe.throw(_("Für {0} ist keine E-Mail-Adresse hinterlegt.").format(label_with_id("Customer", customer)))
@@ -630,6 +777,7 @@ def _build_transient_dunning(
     if not dunning_type or not frappe.db.exists("Dunning Type", dunning_type):
         frappe.throw(_("Bitte einen gültigen Mahnungstyp auswählen."))
 
+    _validate_letter_choice(serienbrief_vorlage, dunning_type)
     type_values = frappe.db.get_value(
         "Dunning Type", dunning_type, ["dunning_fee", "rate_of_interest"], as_dict=True
     ) or {}
@@ -652,7 +800,7 @@ def _build_transient_dunning(
         "outstanding_amount": sum(row["outstanding"] for row in overdue_rows),
         "dunning_fee": fee,
         "rate_of_interest": interest_rate if _as_bool(zinsen_aktiv) else 0,
-        "hv_serienbrief_vorlage": serienbrief_vorlage,
+        "hv_serienbrief_vorlage": serienbrief_vorlage or _serienbrief_vorlage_for_dunning_type(dunning_type),
     }.items():
         if frappe.get_meta("Dunning").get_field(fieldname):
             doc.set(fieldname, value)
@@ -834,6 +982,7 @@ def get_dunning_detail(dunning: str) -> dict:
         "datum": str(doc.get("posting_date") or ""),
         "stufe": doc.get("dunning_type"),
         "vorlageKey": frappe.scrub(doc.get("dunning_type") or ""),
+        "serienbrief_vorlage": doc.get("hv_serienbrief_vorlage"),
         "kanal": "Brief",
         "status": "Gebucht",
         "frist": str(doc.get("due_date") or ""),

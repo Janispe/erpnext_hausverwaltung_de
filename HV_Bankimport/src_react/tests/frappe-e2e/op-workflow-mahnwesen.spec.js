@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { execFileSync } from "node:child_process";
+import { writeFile } from "node:fs/promises";
 
 const FRAPPE_USER = process.env.FRAPPE_USER || "Administrator";
 const FRAPPE_PASSWORD = process.env.FRAPPE_PASSWORD || "admin";
@@ -288,13 +289,15 @@ function benchPython(script) {
 	}
 }
 
-function seedRealDunning(runId) {
+function seedRealDunning(runId, dueDate = "2026-05-15") {
 	// Adapt the legacy fixture to current ERPNext autonaming and the 1:1 lease
 	// invariant. These replacements are scoped to this one bench process.
 	return benchPython(`import frappe, json
 import hausverwaltung.cypress_fixtures as fixtures
 run_id = ${JSON.stringify(runId)}
 company = fixtures._resolve_company()
+fixtures.prepare_e2e_site(company)
+fixtures._ensure_fiscal_year(company, 2026)
 label = "HV UI Mahnung " + run_id
 parent_cc = frappe.db.get_value("Cost Center", {"company":company,"is_group":1}, "name")
 assert parent_cc, "Testcompany benötigt eine Kostenstellen-Gruppe"
@@ -333,7 +336,7 @@ receivable_account = fixtures._ensure_receivable_account(company)
 item_code = fixtures._ensure_test_item(company, income_account)
 template = fixtures._ensure_serienbrief_vorlage(run_id)
 dunning_type = current_dunning_type(company, income_account, cost_center.name, template)
-invoice = frappe.get_doc({"doctype":"Sales Invoice","company":company,"customer":customer,"wohnung":extra["wohnung"],"cost_center":cost_center.name,"posting_date":"2026-05-01","due_date":"2026-05-15","debit_to":receivable_account,"currency":frappe.db.get_value("Company",company,"default_currency") or "EUR","ignore_default_payment_terms_template":1,"remarks":"HV UI Mahnwesen Real " + run_id + " [MV:" + extra["mietvertrag"] + "]","items":[{"item_code":item_code,"item_name":item_code,"description":"HV UI Mahnwesen Real " + run_id,"qty":1,"rate":123.45,"income_account":income_account,"cost_center":cost_center.name,"wohnung":extra["wohnung"]}]})
+invoice = frappe.get_doc({"doctype":"Sales Invoice","company":company,"customer":customer,"wohnung":extra["wohnung"],"cost_center":cost_center.name,"set_posting_time":1,"posting_date":"2026-05-01","due_date":${JSON.stringify(dueDate)},"debit_to":receivable_account,"currency":frappe.db.get_value("Company",company,"default_currency") or "EUR","ignore_default_payment_terms_template":1,"remarks":"HV UI Mahnwesen Real " + run_id + " [MV:" + extra["mietvertrag"] + "]","items":[{"item_code":item_code,"item_name":item_code,"description":"HV UI Mahnwesen Real " + run_id,"qty":1,"rate":123.45,"income_account":income_account,"cost_center":cost_center.name,"wohnung":extra["wohnung"]}]})
 invoice.set("payment_terms_template", None)
 invoice.set("payment_schedule", [])
 invoice.insert(ignore_permissions=True)
@@ -728,13 +731,16 @@ test("OP-Workflow deckt komplexe Mahnwesen- und Offene-Posten-UI-Kanten ab", asy
 	await expect(page.getByRole("heading", { name: "Mahnung erstellen" })).toBeVisible();
 	await expect(page.locator(".mh-tenant-select")).toHaveValue("CUST-UI-ALT");
 	await expect(page.getByText("SI-UI-MAHN-0003").first()).toBeVisible();
+	await expect(page.getByText(/Keine Briefregeln eingerichtet/)).toBeVisible();
+	await expect(page.getByRole("button", { name: "Als Draft speichern" })).toBeDisabled();
+	await page.getByLabel("Briefvorlage für diesen Fall").selectOption("");
 	await page.getByRole("button", { name: "Als Draft speichern" }).click();
 	await expect(page.getByRole("heading", { name: "Mahnung-Draft erstellt" })).toBeVisible();
 	expect(state.createdDunnings).toHaveLength(1);
 	expect(state.createdDunnings[0]).toMatchObject({
 		dunning_type: "Zahlungserinnerung - HP",
-		serienbrief_vorlage: TEMPLATE,
 	});
+	expect(state.createdDunnings[0].serienbrief_vorlage || null).toBeNull();
 	expect(JSON.stringify(state.createdDunnings[0].sales_invoices)).toContain("SI-UI-MAHN-0003");
 	expect(JSON.stringify(state.createdDunnings[0].serienbrief_werte)).toContain("UI Test Sachbearbeitung");
 
@@ -848,6 +854,7 @@ test("OP-Workflow erstellt echte Mahnung als Dunning-Draft in der Datenbank", as
 		await expect(page.getByRole("heading", { name: "Mahnung erstellen" })).toBeVisible();
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(fixture.customer);
 		await expect(page.getByText(fixture.sales_invoice).first()).toBeVisible();
+		await page.getByLabel("Briefvorlage für diesen Fall").selectOption("");
 		await page.getByRole("button", { name: "Als Draft speichern" }).click();
 
 		await expect(page.getByRole("heading", { name: "Mahnung-Draft erstellt" })).toBeVisible();
@@ -896,11 +903,59 @@ test("Geführter Mahnungsworkflow erstellt echten Dunning-Draft in der Datenbank
 		expect(fixture?.sales_invoice, "Seed Sales Invoice").toBeTruthy();
 		expect(dunningsForInvoice(fixture.sales_invoice), "vor UI-Aktion keine Mahnung").toHaveLength(0);
 
+		const standardForAccountsUser = benchPython(`import frappe, json
+from hausverwaltung.hausverwaltung.page.mahnung_workflow import mahnung_workflow as workflow
+assert frappe.conf.hv_disposable_test_site
+role = frappe.get_doc({"doctype": "Role", "role_name": "HV104 Mahnrecht " + ${JSON.stringify(runId)}}).insert()
+user = frappe.get_doc({
+    "doctype": "User", "email": "hv104-" + ${JSON.stringify(runId)} + "@example.invalid",
+    "first_name": "HV104 Buchhaltung", "user_type": "System User",
+    "send_welcome_email": 0, "roles": [{"role": "Accounts User"}, {"role": role.name}],
+}).insert()
+for doctype, may_create in (("Dunning", 1), ("Sales Invoice", 0)):
+    frappe.get_doc({
+        "doctype": "Custom DocPerm", "parent": doctype, "parenttype": "DocType",
+        "parentfield": "permissions", "role": role.name, "permlevel": 0,
+        "read": 1, "write": may_create, "create": may_create,
+    }).insert()
+    frappe.clear_cache(doctype=doctype)
+frappe.set_user(user.name)
+try:
+    assert frappe.has_permission("Dunning", "create"), "Dunning-Anlagerecht fehlt"
+    assert not frappe.has_permission("Serienbrief Vorlage", "read"), "Vorlagen-Leserecht ist zu weit"
+    args = {
+        "sales_invoices": [${JSON.stringify(fixture.sales_invoice)}],
+        "dunning_type": ${JSON.stringify(fixture.dunning_type)},
+        "serienbrief_werte": [{"variable": "ansprechpartner", "wert": "Rollen-Test"}],
+    }
+    for action, extra in ((workflow.render_dunning_preview_pdf, {}), (workflow.create_dunning, {"finalize": False})):
+        try:
+            action(**args, **extra, serienbrief_vorlage=${JSON.stringify(fixture.serienbrief_vorlage)})
+        except frappe.PermissionError:
+            pass
+        else:
+            raise AssertionError("Explizite Vorlage ohne Leserecht akzeptiert")
+    context = workflow.get_dunning_context(${JSON.stringify(fixture.customer)})
+    assert context["briefvorlagen"] == []
+    preview = workflow.render_dunning_preview_pdf(**args)
+    draft = workflow.create_dunning(**args, finalize=False)
+    print(json.dumps({
+        "role": "Accounts User", "pdf": preview["pdf_base64"].startswith("JVBER"),
+        "template": frappe.db.get_value("Dunning", draft["dunning"], "hv_serienbrief_vorlage"),
+    }))
+finally:
+    frappe.db.rollback()
+    frappe.set_user("Administrator")
+    for doctype in ("Dunning", "Sales Invoice"):
+        frappe.clear_cache(doctype=doctype)`);
+		expect(standardForAccountsUser).toEqual({ role: "Accounts User", pdf: true, template: fixture.serienbrief_vorlage });
+
 		await login(page);
 		await page.goto(`/app/mahnung-workflow?party=${encodeURIComponent(fixture.customer)}&invoices=${encodeURIComponent(fixture.sales_invoice)}`);
 		await expect(page.getByRole("heading", { name: "Mahnung erstellen" })).toBeVisible();
 		await expect(page.locator(".mh-tenant-select")).toHaveValue(fixture.customer);
 		await expect(page.getByText(fixture.sales_invoice).first()).toBeVisible();
+		await page.getByLabel("Briefvorlage für diesen Fall").selectOption("");
 
 		await page.getByRole("button", { name: "Als Draft speichern" }).click();
 		await expect(page.getByRole("heading", { name: "Mahnung-Draft erstellt" })).toBeVisible();
@@ -933,5 +988,205 @@ test("Geführter Mahnungsworkflow erstellt echten Dunning-Draft in der Datenbank
 		if (fixture) {
 			cleanupRealDunning(fixture);
 		}
+	}
+});
+
+const recommendationFields = ["mahnung_brief_standard", "mahnung_brief_teilzahlung", "mahnung_brief_staffelmiete"];
+
+function setRecommendationLetters(letters) {
+	return benchPython(`import frappe, json
+doctype = "Hausverwaltung Einstellungen"
+assert frappe.conf.hv_disposable_test_site
+fields = ${JSON.stringify(recommendationFields)}
+values = json.loads(${JSON.stringify(JSON.stringify(letters))})
+previous = [frappe.db.get_single_value(doctype, field) for field in fields]
+for field, value in zip(fields, values):
+    frappe.db.set_single_value(doctype, field, value)
+frappe.clear_document_cache(doctype)
+frappe.db.commit()
+print(json.dumps(previous))`);
+}
+
+function bookDunningTestPayment(fixture, amount) {
+	return benchPython(`import frappe, json
+from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+from hausverwaltung.cypress_fixtures import _leaf_account
+assert frappe.conf.hv_disposable_test_site
+invoice = frappe.get_doc("Sales Invoice", ${JSON.stringify(fixture.sales_invoice)})
+paid = ${amount === null ? "invoice.outstanding_amount" : JSON.stringify(amount)}
+bank = _leaf_account(invoice.company, account_type="Bank")
+payment = get_payment_entry("Sales Invoice", invoice.name, bank_account=bank)
+payment.paid_amount = payment.received_amount = paid
+payment.references[0].allocated_amount = paid
+payment.reference_no = "HV104-" + invoice.name
+payment.reference_date = frappe.utils.nowdate()
+payment.insert()
+payment.submit()
+frappe.db.commit()
+print(json.dumps(payment.name))`);
+}
+
+function pdfText(pdfBase64) {
+	return benchPython(`import base64, io, json
+from pypdf import PdfReader
+pdf = PdfReader(io.BytesIO(base64.b64decode(${JSON.stringify(pdfBase64)})))
+print(json.dumps(" ".join(page.extract_text() for page in pdf.pages)))`);
+}
+
+test("Briefempfehlung je Vertrag aus den offenen Posten mit manueller PDF-Auswahl", async ({ page }, testInfo) => {
+	test.setTimeout(180_000);
+	const runId = `HV104${Date.now()}`;
+	const fixtures = [];
+	const payments = [];
+	let previousLetters;
+	const letter = () => page.getByLabel("Briefvorlage für diesen Fall");
+	const account = page.locator(".mh-var-grid .mh-field", { hasText: "Empfänger-IBAN" }).locator("input");
+	const draftButton = () => page.getByRole("button", { name: "Als Draft speichern" });
+	const recommendation = () => page.getByRole("button", { name: /Vorschlag übernehmen/ });
+	const captureLetterChoice = async (filename) => {
+		await letter().evaluate((select) => select.closest(".mh-field").scrollIntoView({ block: "center" }));
+		await page.screenshot({ path: testInfo.outputPath(filename) });
+	};
+	const chooseInvoices = async (rows) => {
+		await page.goto("/app/op-workflow");
+		await page.getByRole("textbox", { name: "Fälligkeit von", exact: true }).fill("01.05.2026");
+		await page.getByRole("textbox", { name: "Fälligkeit von", exact: true }).press("Tab");
+		await page.locator(".op-search").fill(runId);
+		for (const fixture of rows) {
+			await page.getByRole("row").filter({ hasText: fixture.sales_invoice })
+				.locator(".col-check input").check();
+		}
+		await page.getByRole("button", { name: "Mahnung erstellen", exact: true })
+			.and(page.locator(".op-bulk-btn")).click();
+		await expect(page.getByRole("heading", { name: "Mahnung erstellen", exact: true })).toBeVisible();
+	};
+
+	try {
+		benchPython("import frappe\nassert frappe.conf.hv_disposable_test_site");
+		for (const day of [15, 16, 17]) {
+			fixtures.push(seedRealDunning(`${runId}-${day}`, `2026-05-${day}`));
+		}
+		const [standard, partial, ambiguous] = fixtures;
+		previousLetters = setRecommendationLetters(fixtures.map((fixture) => fixture.serienbrief_vorlage));
+		benchPython(`import frappe, json
+from frappe.utils import add_years, nowdate
+lease = frappe.get_doc("Mietvertrag", ${JSON.stringify(ambiguous.mietvertrag)})
+lease.append("miete", {"von": add_years(nowdate(), 1), "miete": 135, "art": "Monatlich"})
+lease.save()
+frappe.db.set_value("Dunning Type", ${JSON.stringify(standard.dunning_type)}, "hv_serienbrief_vorlage", ${JSON.stringify(standard.serienbrief_vorlage)})
+for i, template in enumerate(${JSON.stringify(fixtures.map((fixture) => fixture.serienbrief_vorlage))}):
+    doc = frappe.get_doc("Serienbrief Vorlage", template)
+    doc.content = "<p>Briefvariante-" + str(i) + " {{ ansprechpartner }} {{ kontonummer }}</p>"
+    doc.append("variables", {"variable": "kontonummer", "label": "Empfänger-IBAN", "variable_type": "String", "optional": 1})
+    if i == 1:
+        doc.append("variablenbelegungen", {"bezeichnung": "Teilzahlungskonto", "ist_standard": 1,
+            "werte": json.dumps({"kontonummer": {"value": "TEST-IBAN-TEILZAHLUNG"}})})
+    if i == 0:
+        doc.variablen_werte = json.dumps({"kontonummer": {"value": "TEST-IBAN-STANDARD"}})
+    doc.save()
+frappe.db.commit()`);
+		payments.push(bookDunningTestPayment(partial, 20));
+		payments.push(bookDunningTestPayment(ambiguous, 20));
+
+		await login(page);
+		await chooseInvoices([standard]);
+		await expect(page.locator(".mh-tenant-select")).toHaveValue(standard.customer);
+		await expect(page.getByText(/vollständig offen und die Monatsmiete/)).toBeVisible();
+		await expect(recommendation()).toContainText(standard.serienbrief_vorlage);
+		await expect(draftButton()).toBeDisabled();
+		await recommendation().click();
+		await expect(letter()).toHaveValue(standard.serienbrief_vorlage);
+		await expect(draftButton()).toBeEnabled();
+
+		await chooseInvoices(fixtures);
+		await expect(page.locator(".mh-tenant-select")).toHaveValue(standard.customer);
+		await expect(recommendation()).toContainText(standard.serienbrief_vorlage);
+		await recommendation().click();
+		await account.fill("TEST-IBAN-NUR-FALL-1");
+		await page.getByRole("button", { name: "Fall 1 von 3 überspringen" }).click();
+		await expect(page.locator(".mh-tenant-select")).toHaveValue(partial.customer);
+		await expect(letter()).toHaveValue("__choose__");
+		await expect(account).toHaveValue("TEST-IBAN-STANDARD");
+		await expect(page.getByText(/Teilzahlungen gebucht/)).toBeVisible();
+		await expect(recommendation()).toContainText(partial.serienbrief_vorlage);
+		await recommendation().click();
+		await expect(letter()).toHaveValue(partial.serienbrief_vorlage);
+		await expect(account).toHaveValue("TEST-IBAN-TEILZAHLUNG");
+
+		const previewResponse = page.waitForResponse((response) =>
+			response.url().includes("mahnung_workflow.render_dunning_preview_pdf")
+			&& (response.request().postData() || "").includes("HV104-Fallwert"), { timeout: 15_000 });
+		await expect(letter().locator('option[value=""]')).toContainText(standard.serienbrief_vorlage);
+		await letter().selectOption(standard.serienbrief_vorlage);
+		await expect(account).toHaveValue("TEST-IBAN-STANDARD");
+		await page.locator(".mh-var-grid .mh-field", { hasText: "Ansprechpartner" }).locator("input").fill("HV104-Fallwert");
+		const previewResult = await previewResponse;
+		const previewBody = await previewResult.json();
+		expect(previewResult.ok(), previewBody.exception).toBe(true);
+		const preview = previewBody.message;
+		expect(pdfText(preview.pdf_base64)).toContain("Briefvariante-0 HV104-Fallwert TEST-IBAN-STANDARD");
+		await expect(page.locator(".mh-pdf-preview-frame")).toBeVisible();
+		await captureLetterChoice("briefauswahl-teilzahlung.png");
+
+		await draftButton().click();
+		await expect(page.getByRole("heading", { name: "Mahnung-Draft erstellt" })).toBeVisible();
+		const [draft] = dunningsForInvoice(partial.sales_invoice);
+		expect(draft).toMatchObject({ customer: partial.customer, docstatus: 0, hv_serienbrief_vorlage: standard.serienbrief_vorlage });
+		const draftVariables = benchPython(`import frappe, json
+doc = frappe.get_doc("Dunning", ${JSON.stringify(draft.name)})
+print(json.dumps({row.variable: row.wert for row in doc.hv_serienbrief_werte}))
+# Exercise the separate create-and-finalize path with the same editor selection.
+assert frappe.conf.hv_disposable_test_site and doc.docstatus == 0
+frappe.delete_doc("Dunning", doc.name)
+frappe.db.commit()`);
+		expect(draftVariables.ansprechpartner).toBe("HV104-Fallwert");
+		expect(draftVariables.kontonummer).toBe("TEST-IBAN-STANDARD");
+		await page.getByRole("button", { name: "Schließen", exact: true }).click();
+
+		const finalResponse = page.waitForResponse((response) =>
+			response.url().includes("mahnung_workflow.create_dunning"), { timeout: 15_000 });
+		await page.getByRole("button", { name: "Erstellen & PDF erzeugen", exact: true }).click();
+		const finalResult = await finalResponse;
+		const finalBody = await finalResult.json();
+		expect(finalResult.ok(), finalBody.exception).toBe(true);
+		const final = finalBody.message;
+		await expect(page.getByRole("heading", { name: "Mahnung erstellt", exact: true })).toBeVisible();
+		expect(final).toMatchObject({ docstatus: 1, kanal: "Brief", email_queue: null });
+		expect(dunningsForInvoice(partial.sales_invoice)[0].hv_serienbrief_vorlage).toBe(standard.serienbrief_vorlage);
+		const attachment = await page.request.get(final.pdf);
+		expect(attachment.ok()).toBe(true);
+		const finalText = pdfText((await attachment.body()).toString("base64"));
+		expect(finalText).toContain("Briefvariante-0 HV104-Fallwert TEST-IBAN-STANDARD");
+		await writeFile(testInfo.outputPath("vorlage-und-pdf.json"), JSON.stringify({ draft, draftVariables, final, finalText }, null, 2));
+
+		await page.getByRole("button", { name: "Nächster Vertrag" }).click();
+		await expect(page.locator(".mh-tenant-select")).toHaveValue(ambiguous.customer);
+		await expect(page.getByText(/Mehrere Briefregeln treffen zu/)).toBeVisible();
+		await expect(recommendation()).toHaveCount(0);
+		await expect(letter()).toHaveValue("__choose__");
+		await expect(account).toHaveValue("TEST-IBAN-STANDARD");
+		await expect(page.locator(".mh-var-grid .mh-field", { hasText: "Ansprechpartner" }).locator("input")).toHaveValue("");
+		await expect(draftButton()).toBeDisabled();
+		await captureLetterChoice("briefregeln-konflikt.png");
+
+		await letter().selectOption(ambiguous.serienbrief_vorlage);
+		payments.push(bookDunningTestPayment(ambiguous, null));
+		const rejected = page.waitForResponse((response) => response.url().includes("mahnung_workflow.create_dunning"));
+		await draftButton().click();
+		expect((await rejected).ok()).toBe(false);
+		expect(dunningsForInvoice(ambiguous.sales_invoice)).toHaveLength(0);
+		await page.reload();
+		await expect(page.getByText("Wählen Sie mindestens einen offenen Posten aus.")).toBeVisible();
+		await expect(recommendation()).toHaveCount(0);
+		await expect(draftButton()).toBeDisabled();
+	} finally {
+		if (previousLetters) setRecommendationLetters(previousLetters);
+		for (const payment of payments.reverse()) {
+			benchPython(`import frappe
+payment = frappe.get_doc("Payment Entry", ${JSON.stringify(payment)})
+payment.cancel()
+frappe.db.commit()`);
+		}
+		for (const fixture of fixtures.reverse()) cleanupRealDunning(fixture);
 	}
 });

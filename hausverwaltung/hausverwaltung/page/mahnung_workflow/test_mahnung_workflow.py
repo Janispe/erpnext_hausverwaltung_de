@@ -61,6 +61,96 @@ class TestDunningRecommendations(unittest.TestCase):
 		resolve.assert_called_once_with(4)
 
 
+class TestDunningLetterEvidence(unittest.TestCase):
+	def test_only_configured_and_accessible_dunning_letters_can_be_suggested(self):
+		settings = {
+			"mahnung_brief_standard": "Public",
+			"mahnung_brief_teilzahlung": "Unavailable",
+		}
+		with patch.object(frappe, "get_cached_doc", return_value=settings):
+			self.assertEqual(mahnung_workflow._load_briefregeln([{"name": "Public"}]), {"standard": "Public"})
+
+	def test_contract_schedule_requires_current_rent_and_real_future_increase(self):
+		current = frappe._dict(art="Monatlich", von="2026-01-01", miete=800)
+		future = frappe._dict(art="Monatlich", von="2027-01-01", miete=830)
+		fixed = frappe._dict(art="Festbetrag", von="2026-01-01", miete=20)
+		for rows, expected in (
+			([current, fixed], "standard"),
+			([future, current, fixed], "staffelmiete"),
+			([future], None),
+			([current, current, future], None),
+			([], None),
+		):
+			with self.subTest(rows=rows):
+				self.assertEqual(
+					mahnung_workflow._contract_rent_type(frappe._dict(von="2026-01-01", miete=rows), "2026-12-01"),
+					expected,
+				)
+
+	def test_staffel_after_contract_end_cannot_establish_stepped_rent(self):
+		contract = frappe._dict(von="2026-01-01", bis="2026-12-31", miete=[
+			frappe._dict(art="Monatlich", von="2026-01-01", miete=800),
+			frappe._dict(art="Monatlich", von="2027-01-01", miete=830),
+		])
+		self.assertEqual(mahnung_workflow._contract_rent_type(contract, "2026-12-01"), "standard")
+		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2027-01-01"))
+		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2025-12-01"))
+
+	def test_rent_already_effective_at_contract_start_remains_part_of_the_schedule(self):
+		contract = frappe._dict(von="2026-02-01", bis="2026-12-31", miete=[
+			frappe._dict(art="Monatlich", von="2025-01-01", miete=750),
+			frappe._dict(art="Monatlich", von="2026-01-01", miete=800),
+			frappe._dict(art="Monatlich", von="2026-07-01", miete=850),
+		])
+		self.assertEqual(mahnung_workflow._contract_rent_type(contract, "2026-06-01"), "staffelmiete")
+		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2026-12-01"))
+		contract.miete.pop()
+		self.assertEqual(mahnung_workflow._contract_rent_type(contract, "2026-12-01"), "standard")
+
+	def test_stage_iban_uses_its_letter_default_unless_the_stage_configures_an_override(self):
+		template = frappe._dict(
+			variables=[{"variable": "kontonummer", "variable_type": "String"}],
+			variablen_werte='{"kontonummer": {"value": "TEMPLATE-IBAN"}}',
+		)
+		stage = frappe._dict(name="stage", hv_serienbrief_vorlage="letter", dunning_fee=0, rate_of_interest=0)
+		for stage_variables, expected in (([], "TEMPLATE-IBAN"), ([{"variable": "kontonummer", "wert": "STAGE-IBAN"}], "STAGE-IBAN")):
+			with (
+				self.subTest(stage_variables=stage_variables),
+				patch.object(frappe, "get_meta", return_value=MagicMock()),
+				patch.object(frappe, "get_all", return_value=[stage]),
+				patch.object(frappe, "get_cached_doc", side_effect=lambda doctype, name: (
+					template if doctype == "Serienbrief Vorlage" else {"hv_serienbrief_werte": stage_variables}
+				)),
+				patch.object(mahnung_workflow, "_absender", return_value={"iban": "SENDER-IBAN"}),
+			):
+				[loaded] = mahnung_workflow._load_vorlagen()
+				defaults = {variable["name"]: variable["default"] for variable in loaded["variablen"]}
+				self.assertEqual(defaults["kontonummer"], expected)
+
+	def test_reduced_balance_requires_an_active_matching_payment_allocation(self):
+		invoices = [
+			frappe._dict(name=name, company="Synthetic", debit_to="Receivables", currency="EUR",
+				grand_total=100, rounded_total=0, outstanding_amount=outstanding)
+			for name, outstanding in (("open", 100), ("part", 80), ("other", 80), ("paid", 0), ("mixed", 75))
+		]
+		ledger = [
+			frappe._dict(against_voucher_no=name, account=account, company="Synthetic",
+				account_currency="EUR", amount_in_account_currency=amount)
+			for name, account, amount in (
+				("part", "Receivables", -20), ("other", "Other account", -20),
+				("paid", "Receivables", -100), ("mixed", "Receivables", -20),
+			)
+		]
+		with patch.object(frappe, "get_all", return_value=ledger) as query:
+			self.assertEqual(
+				mahnung_workflow._payment_evidence("CUST-1", invoices, "2026-12-01"),
+				{"open": "offen", "part": "teilzahlung"},
+			)
+		self.assertEqual(query.call_args.kwargs["filters"]["delinked"], 0)
+		self.assertEqual(query.call_args.kwargs["filters"]["party"], "CUST-1")
+		self.assertEqual(query.call_args.kwargs["filters"]["voucher_type"], "Payment Entry")
+
+
 class TestDunningAccessAndTenancyIdentity(unittest.TestCase):
 	def test_tenant_detail_queries_only_invoices_overdue_today(self):
 		with patch.object(mahnung_workflow.frappe, "get_doc", return_value=MagicMock()), \
@@ -228,6 +318,46 @@ class TestSerienbriefVariableAssignments(unittest.TestCase):
 
 	def test_returns_empty_assignments_without_template(self):
 		self.assertEqual(mahnung_workflow._serienbrief_variable_assignments(None), [])
+
+
+class TestCaseSpecificDunningLetters(unittest.TestCase):
+	def test_lists_readable_dunning_letters_with_scalar_defaults_and_assignments(self):
+		template = frappe._dict(variablen_werte='{"Frist": {"value": 0}}', variables=[
+			frappe._dict(variable="Frist", variable_type="Zahl"),
+			frappe._dict(variable="vertrag", variable_type="Doctype"),
+		], variablenbelegungen=[])
+		with (
+			patch.object(frappe.db, "exists", return_value=True),
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(frappe, "get_list", return_value=["Mietbrief"]) as get_list,
+			patch.object(frappe, "get_cached_doc", return_value=template),
+		):
+			letters = mahnung_workflow._load_briefvorlagen()
+		self.assertEqual(get_list.call_args.kwargs["filters"], {"haupt_verteil_objekt": "Dunning"})
+		self.assertEqual(letters[0]["name"], "Mietbrief")
+		self.assertEqual([(v["name"], v["default"]) for v in letters[0]["variablen"]], [("frist", 0)])
+
+	def test_explicit_letter_requires_permission_and_dunning_compatibility(self):
+		template = frappe._dict(haupt_verteil_objekt="Sales Invoice", check_permission=MagicMock())
+		with patch.object(frappe, "get_doc", return_value=template):
+			with self.assertRaises(frappe.ValidationError):
+				mahnung_workflow._validate_letter_choice("Rechnung", "M1")
+			template.haupt_verteil_objekt = "Dunning"
+			mahnung_workflow._validate_letter_choice("Teilzahlung", "M1")
+			template.check_permission.side_effect = frappe.PermissionError
+			with self.assertRaises(frappe.PermissionError):
+				mahnung_workflow._validate_letter_choice("Teilzahlung", "M1")
+
+	def test_untyped_template_only_as_an_existing_stage_default(self):
+		template = frappe._dict(check_permission=MagicMock())
+		with (
+			patch.object(frappe, "get_doc", return_value=template),
+			patch.object(frappe.db, "has_column", return_value=True),
+			patch.object(frappe.db, "get_value", return_value="Alter Standard"),
+		):
+			mahnung_workflow._validate_letter_choice("Alter Standard", "M1")
+			with self.assertRaises(frappe.ValidationError):
+				mahnung_workflow._validate_letter_choice("Andere Vorlage", "M1")
 
 
 if __name__ == "__main__":
