@@ -142,4 +142,8 @@ test("preview, draft and final letter send the same explicit template to the ser
     assert.equal(args.dunning_type, "M2");
   }
   assert.deepEqual(calls.slice(1).map((call) => call.args.finalize), [0,1]);
+
+  await actions.previewDunning({ ...payload, serienbriefVorlage: null });
+  await actions.createDunning({ ...payload, serienbriefVorlage: null, finalize: false });
+  assert.deepEqual(calls.slice(-2).map((call) => call.args.serienbrief_vorlage), [null, null]);
 });

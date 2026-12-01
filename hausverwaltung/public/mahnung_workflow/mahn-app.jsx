@@ -139,6 +139,7 @@ function MahnApp() {
   const letters = M.briefvorlagen || [];
   const withLetter = (v, name) => window.MAHN_ADAPTER.stageWithLetter(v, letters.find((letter) => letter.name === name));
   const vorlage = withLetter(stage, letterName);
+  const letterOverride = letterName === null || (letterName === "" && !stage.custom) ? null : vorlage.serienbrief_vorlage;
 
   const [mahndatum, setMahndatum] = useStateApp(M.TODAY);
   const [kanal, setKanal] = useStateApp("Brief");
@@ -173,7 +174,7 @@ function MahnApp() {
 
   // Vorlagen-Variablen initialisieren (frist_tage, mahngebuehr, kontonummer, generisch)
   const parseGeld = (s) => parseFloat(String(s).replace(/\./g, "").replace(",", ".")) || 0;
-  const applyVariablenbelegung = (v, assignment, keepAccount = false) => {
+  const applyVariablenbelegung = (v, assignment) => {
     const vars = v.variablen || [];
     const assignmentValues = assignment?.values || {};
     const assignedValue = (variable) => (
@@ -182,9 +183,7 @@ function MahnApp() {
         : variable.default ?? ""
     );
     const kn = vars.find((x) => x.name === "kontonummer");
-    if (!keepAccount || Object.prototype.hasOwnProperty.call(assignmentValues, "kontonummer")) {
-      setKontonummer(kn ? assignedValue(kn) : M.absender.iban);
-    }
+    setKontonummer(kn ? assignedValue(kn) : M.absender.iban);
     const rest = {};
     vars.forEach((x) => {
       if (!["frist_tage", "mahngebuehr", "kontonummer"].includes(x.name)) rest[x.name] = assignedValue(x);
@@ -284,7 +283,7 @@ function MahnApp() {
     const v = withLetter(stage, name);
     const assignment = (v.variablenbelegungen || []).find((a) => a.is_default);
     setVariablenbelegung(assignment?.label || "");
-    applyVariablenbelegung(v, assignment, true);
+    applyVariablenbelegung(v, assignment);
   };
 
   useEffectApp(() => {
@@ -393,6 +392,7 @@ function MahnApp() {
     mieter, vorlageLabel: vorlage.label,
     dunningType: vorlage.dunning_type,
     serienbriefVorlage: letterName === null ? null : vorlage.serienbrief_vorlage,
+    letterOverride,
     dunning: locked ? viewEntry.beleg : null,
     mahndatum, frist, kanal, anrede, betreff, einleitung, schluss,
     fristTage,
@@ -415,7 +415,7 @@ function MahnApp() {
     if (window.MAHN_ACTIONS && window.MAHN_ACTIONS.createDunning) {
       try {
         const r = await window.MAHN_ACTIONS.createDunning({
-          party: mieter.id, vorlageKey, dunningType: vorlage.dunning_type, serienbriefVorlage: vorlage.serienbrief_vorlage,
+          party: mieter.id, vorlageKey, dunningType: vorlage.dunning_type, serienbriefVorlage: letterOverride,
           mahndatum, fristTage, kanal,
           belege: posten.map((p) => p.beleg),
           mahngebuehr: gebuehr, zinssatz, zinsenAktiv,

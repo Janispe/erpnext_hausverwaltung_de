@@ -83,9 +83,18 @@ class TestDunningLetterEvidence(unittest.TestCase):
 		):
 			with self.subTest(rows=rows):
 				self.assertEqual(
-					mahnung_workflow._contract_rent_type(frappe._dict(miete=rows), "2026-12-01"),
+					mahnung_workflow._contract_rent_type(frappe._dict(von="2026-01-01", miete=rows), "2026-12-01"),
 					expected,
 				)
+
+	def test_staffel_after_contract_end_cannot_establish_stepped_rent(self):
+		contract = frappe._dict(von="2026-01-01", bis="2026-12-31", miete=[
+			frappe._dict(art="Monatlich", von="2026-01-01", miete=800),
+			frappe._dict(art="Monatlich", von="2027-01-01", miete=830),
+		])
+		self.assertEqual(mahnung_workflow._contract_rent_type(contract, "2026-12-01"), "standard")
+		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2027-01-01"))
+		self.assertIsNone(mahnung_workflow._contract_rent_type(contract, "2025-12-01"))
 
 	def test_reduced_balance_requires_an_active_matching_payment_allocation(self):
 		invoices = [

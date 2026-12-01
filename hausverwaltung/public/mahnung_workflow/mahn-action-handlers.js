@@ -47,7 +47,7 @@
           zinssatz: payload.zinssatz,
           zinsen_aktiv: payload.zinsenAktiv ? 1 : 0,
           kanal: payload.kanal,
-          serienbrief_vorlage: payload.serienbriefVorlage || vorlage.serienbrief_vorlage || null,
+          serienbrief_vorlage: payload.serienbriefVorlage || null,
           serienbrief_werte: serializeSerienbriefWerte(payload),
           finalize: payload.finalize === false ? 0 : 1,
         },

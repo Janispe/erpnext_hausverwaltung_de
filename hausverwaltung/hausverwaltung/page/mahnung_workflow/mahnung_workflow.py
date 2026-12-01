@@ -19,6 +19,7 @@ from frappe.utils import add_days, cint, date_diff, flt, getdate, nowdate
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
     _parse_variable_values,
     _resolve_dunning_type,
+    _serienbrief_vorlage_for_dunning_type,
     _submitted_dunning_count,
 )
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
@@ -236,13 +237,24 @@ def _load_briefregeln(letters: list[dict]) -> dict[str, str]:
 
 
 def _contract_rent_type(contract, today: str) -> str | None:
-    """A current monthly rent and a recorded future increase establish a Staffel."""
+    """Only monthly rates effective within the active tenancy can establish a Staffel."""
+    cutoff = getdate(today)
+    start = getdate(contract.von) if contract.von else None
+    end = getdate(contract.bis) if contract.bis else None
+    if not start or cutoff < start or (end and cutoff > end):
+        return None
+
     monthly = [row for row in contract.miete or [] if row.art == "Monatlich"]
     dates = [getdate(row.von) for row in monthly if row.von and flt(row.miete) > 0]
-    if len(dates) != len(monthly) or len(set(dates)) != len(dates):
+    if len(dates) != len(monthly):
         return None
-    prices = sorted(zip(dates, (flt(row.miete) for row in monthly)))
-    cutoff = getdate(today)
+    prices = sorted(
+        (effective_from, flt(row.miete))
+        for effective_from, row in zip(dates, monthly)
+        if effective_from >= start and (not end or effective_from <= end)
+    )
+    if len({date for date, _ in prices}) != len(prices):
+        return None
     current = [price for start, price in prices if start <= cutoff]
     future = [price for start, price in prices if start > cutoff]
     if not current:
@@ -783,7 +795,7 @@ def _build_transient_dunning(
         "outstanding_amount": sum(row["outstanding"] for row in overdue_rows),
         "dunning_fee": fee,
         "rate_of_interest": interest_rate if _as_bool(zinsen_aktiv) else 0,
-        "hv_serienbrief_vorlage": serienbrief_vorlage,
+        "hv_serienbrief_vorlage": serienbrief_vorlage or _serienbrief_vorlage_for_dunning_type(dunning_type),
     }.items():
         if frappe.get_meta("Dunning").get_field(fieldname):
             doc.set(fieldname, value)
