@@ -14,8 +14,8 @@ def execute():
         }],
         "Email Queue": [{
             "fieldname": "hv_dunning_dispatch",
-            "label": "Offenen Mahnversand für Wiederholung aufbewahren",
-            "fieldtype": "Check",
+            "label": "Mahnversandstatus der Queue",
+            "fieldtype": "Int",
             "insert_after": "status",
             "hidden": 1,
             "read_only": 1,

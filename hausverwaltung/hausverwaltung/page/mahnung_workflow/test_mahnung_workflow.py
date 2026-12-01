@@ -402,6 +402,34 @@ class TestGuidedDunningDispatch(payment_tests.TestPaymentDimensionsIntegration):
 		self.assertEqual(archived["email_sent_to"], selected)
 		self.assertIsNone(archived["email_queue"])
 
+	def test_cancelled_failed_queue_cannot_send_after_standard_retry(self):
+		address = "cancelled@example.invalid"
+		self._contact([address], self.contract)
+		invoice = self._invoice()
+		account = frappe.new_doc("Email Account", email_id="sender@example.invalid")
+		with (
+			patch.object(EmailAccount, "find_outgoing", return_value=account),
+			patch.object(mahnung_workflow, "_render_dunning_pdf", return_value=b"%PDF-1.4"),
+		):
+			result = mahnung_workflow.create_dunning(
+				[invoice.name], self._letter_type(invoice), posting_date="2026-10-16",
+				mahngebuehr=0, zinsen_aktiv=False, kanal="E-Mail", email_recipients=[address],
+			)
+		queue = frappe.get_doc("Email Queue", result["email_queue"])
+		queue.update_status("Error", error="synthetic failure")
+		doc = frappe.get_doc("Dunning", result["dunning"])
+		doc.cancel()
+		self.assertEqual(doc.docstatus, 2)
+		email_queue_module.retry_sending([queue.name])
+		self.assertEqual(frappe.db.get_value("Email Queue", queue.name, "status"), "Not Sent")
+		with patch.object(EmailQueue, "send") as send:
+			email_queue_module.send_now(queue.name, force_send=True)
+		send.assert_not_called()
+		self.assertEqual(frappe.db.get_value("Email Queue", queue.name, "status"), "Error")
+		detail = mahnung_workflow.get_dunning_detail(doc.name)
+		self.assertEqual(detail["status"], "E-Mail-Versand gestoppt")
+		self.assertFalse(detail["can_retry_email"])
+
 	def test_previews_and_drafts_do_not_send_and_history_needs_evidence(self):
 		invoice = self._invoice()
 		args = {"sales_invoices": [invoice.name], "dunning_type": self._letter_type(invoice),

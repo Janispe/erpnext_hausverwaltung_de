@@ -15,6 +15,10 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, date_diff, flt, nowdate, validate_email_address
 
+from hausverwaltung.hausverwaltung.overrides.email_queue import (
+    DUNNING_DISPATCH_ACTIVE,
+    DUNNING_DISPATCH_CANCELLED,
+)
 from hausverwaltung.hausverwaltung.page.op_workflow.op_workflow import (
     _resolve_dunning_type,
     _submitted_dunning_count,
@@ -814,7 +818,7 @@ def _send_dunning_email(doc, *, recipients: list[str], pdf_content: bytes):
     })
     communication.flags.skip_add_signature = True
     communication.insert(ignore_permissions=True)
-    queue_doc.db_set({"communication": communication.name, "hv_dunning_dispatch": 1})
+    queue_doc.db_set({"communication": communication.name, "hv_dunning_dispatch": DUNNING_DISPATCH_ACTIVE})
     return queue_doc
 
 
@@ -846,6 +850,8 @@ def _dispatch_details(doc) -> dict:
     if queue:
         if sent_to and len(sent_to) == len(queue.recipients):
             status = _("E-Mail versendet")
+        elif queue.hv_dunning_dispatch == DUNNING_DISPATCH_CANCELLED:
+            status = _("E-Mail-Versand gestoppt")
         elif queue.status == "Error":
             status = _("E-Mail-Versand fehlgeschlagen")
             can_retry = doc.docstatus == 1
@@ -918,8 +924,8 @@ def validate_dunning_dispatch_can_cancel(doc, method=None) -> None:
         return
     if queue.is_to_be_sent() or queue.status == "Sending":
         frappe.throw(_("Der E-Mail-Versand läuft noch. Bitte prüfen Sie zuerst den Versandstatus."))
-    # Cancellation makes a failed queue ineligible for guided retry.
-    queue.db_set("hv_dunning_dispatch", 0)
+    # A standard queue retry can reset the Core status but leaves this marker intact.
+    queue.db_set("hv_dunning_dispatch", DUNNING_DISPATCH_CANCELLED)
 
 
 @frappe.whitelist()
