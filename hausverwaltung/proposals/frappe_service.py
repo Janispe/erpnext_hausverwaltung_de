@@ -1,7 +1,6 @@
 """Frappe request-owned transaction path. No SQLite, PE or client identities.
 
-Disabled by default; only a new isolated synthetic site may explicitly enable
-hv_proposals_synthetic_enabled. The request commits core+business+audit together.
+Proposal surfaces are opt-in per site. The request commits core+business+audit together.
 No method here commits, changes users or bypasses normal document permissions.
 """
 from functools import partial, wraps
@@ -40,6 +39,8 @@ def _is_action_enabled(action):
 		return False
 	if spec.surface == "doc":
 		return frappe.conf.get("hv_proposals_enabled") in (True, 1)
+	if spec.surface == "bankimport":
+		return registry.bank_proposals_enabled(frappe.conf)
 	return frappe.conf.get("hv_proposals_synthetic_enabled") is True
 
 
@@ -406,20 +407,23 @@ def _exact(binding):
 	return doc, body
 
 
-def _lock_for(pid):
+def _lock_for(pid, *, agent_revision=False):
 	identity = frappe.db.get_value(PROPOSAL, pid, ["package", "action"], as_dict=True)
 	if not identity or not registry.public(identity.action):
 		_deny()
-	_lock_scope(identity.package)
+	_lock_scope(identity.package, agent_revision=agent_revision)
 	_lock_package(identity.package)
 
 
-def _lock_scope(package):
+def _lock_scope(package, *, agent_revision=False):
 	if not isinstance(package, str) or not package.startswith("BANK-"):
 		return
 	import_name = frappe.db.get_value(PACKAGE, {"name": package, "reference_doctype": "Bankauszug Import"}, "reference_name")
 	if isinstance(import_name, str) and import_name:
-		_bank().import_document(import_name, "write")
+		from . import bank_dispatch
+
+		permission = "read" if agent_revision and bank_dispatch.automatic(package) else "write"
+		_bank().import_document(import_name, permission)
 		_bank().lock_import(import_name)
 
 
@@ -674,7 +678,7 @@ def revise(binding, payload, dependencies=None, metadata=None):
 	_not_administrator()
 	ref = _binding(binding)
 	meta = domain.metadata(_json(metadata, dict))
-	_lock_for(ref["id"])
+	_lock_for(ref["id"], agent_revision=True)
 	doc, old = _exact(ref)
 	if doc.action in registry.BANK_ACTION_NAMES:
 		return _bank().revise(doc, old, _json(payload, dict), dependencies, meta)

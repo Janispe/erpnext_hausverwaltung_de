@@ -9,6 +9,7 @@ import frappe
 from frappe.model.document import Document
 from frappe.utils import add_days, cint, flt, getdate
 
+from hausverwaltung.proposals.registry import bank_proposals_enabled
 from hausverwaltung.hausverwaltung.utils.document_naming import make_document_name
 from hausverwaltung.hausverwaltung.utils.booking_locks import lock_accounting_scope
 from hausverwaltung.hausverwaltung.utils.bankimport_rules import (
@@ -815,7 +816,7 @@ def _get_row_bank_transaction_name(row: Document) -> Optional[str]:
 def _set_row_payment_document(row: Document, payment_document_type: str, payment_document: str) -> None:
     row.db_set("payment_document_type", payment_document_type)
     row.db_set("payment_document", payment_document)
-    if frappe.conf.get("hv_proposals_synthetic_enabled") is True:
+    if bank_proposals_enabled(frappe.conf):
         from hausverwaltung.proposals.bank_packages import linked_voucher
 
         source = "rule" if booking_rule_active.get() else "manual"
@@ -1753,10 +1754,13 @@ def parse_csv(docname: str) -> Dict[str, Any]:
             "row_status": existing_status,
         })
 
-    # replace child table
-    doc.set("rows", [])
-    for r in rows:
-        doc.append("rows", r)
+    from hausverwaltung.proposals import bank_dispatch
+
+    dispatch_digest = None
+    import_rows = rows
+    if bank_dispatch.enabled() and rows:
+        import_rows, dispatch_digest = bank_dispatch.prepare_rows(doc, rows)
+    doc.set("rows", import_rows)
 
     # Saldo-Felder aus CSV. Reihenfolge:
     #   1. Footer "Kontostand;<datum>;;;<betrag>" = echter Schluss-Saldo (bevorzugt).
@@ -1776,6 +1780,7 @@ def parse_csv(docname: str) -> Dict[str, Any]:
     doc.save()
     auto_create = _auto_create_transactions_for_ready_rows(doc.name)
     _recompute_doc_status(doc.name)
+    bank_dispatch.record(doc, dispatch_digest)
     return {
         "rows": rows,
         "count": len(rows),

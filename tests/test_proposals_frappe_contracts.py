@@ -483,6 +483,20 @@ class PackageContracts(unittest.TestCase):
 		with self.assertRaises(self.Denied):
 			self.service.enabled(d.DOC_CREATE_ACTION)
 
+	def test_bank_flag_only_enables_bank_actions(self):
+		for conf, expected in (
+			({}, set()),
+			({"hv_bank_proposals_enabled": "false"}, set()),
+			({"hv_bank_proposals_enabled": True}, set(registry.BANK_ACTION_NAMES)),
+			({"hv_bank_proposals_enabled": True, "hv_proposals_enabled": True},
+				set(registry.BANK_ACTION_NAMES) | set(d.DOC_ACTIONS)),
+		):
+			with self.subTest(conf=conf):
+				self.fake.conf = conf
+				self.assertEqual(set(self.service._enabled_actions()), expected)
+				with self.assertRaises(self.Denied):
+					self.service.enabled(d.ACTION)
+
 	def test_bank_response_hides_internal_state_from_public_result(self):
 		doc = SimpleNamespace(
 			name="HVP-BANK-1",

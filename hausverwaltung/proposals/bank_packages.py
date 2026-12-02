@@ -5,7 +5,7 @@ from datetime import timedelta
 import frappe
 from frappe.utils import now_datetime
 
-from . import bank_action as actions, domain, frappe_service as core, registry
+from . import bank_action as actions, bank_dispatch, domain, frappe_service as core, registry
 from .frappe_guards import service_scope
 
 REQUEST = "HV Bank Proposal Request"
@@ -49,6 +49,8 @@ def _rows(package, row=None, lock=False):
 
 
 def _agent(package=None):
+	if not registry.bank_proposals_enabled(frappe.conf):
+		core._deny()
 	user = core._actor()
 	roles = core.roles_of(user)
 	if core.AGENT not in roles or core.REVIEWER in roles:
@@ -59,6 +61,8 @@ def _agent(package=None):
 
 
 def _writer(import_name):
+	if not registry.bank_proposals_enabled(frappe.conf):
+		core._deny()
 	core._actor(human=True)
 	actions.import_document(import_name, "write")
 	actions.lock_import(import_name)
@@ -113,11 +117,12 @@ def _resolve_requests(requests):
 
 @core._api
 def open_requests(import_name):
-	_agent()
-	doc = actions.import_document(import_name, "write")
+	agent = _agent()
 	package = _latest(import_name)
-	if not package or frappe.db.get_value(core.PACKAGE, package, "agent") != frappe.session.user:
+	doc = actions.import_document(import_name, "read" if bank_dispatch.automatic(package) else "write")
+	if not package or frappe.db.get_value(core.PACKAGE, package, "agent") != agent:
 		return []
+	bank_dispatch.check_package(agent, doc, package)
 	rows = {row.name: row for row in doc.rows}
 	return [request for request in _pending_requests(package)
 		if request.proposal or (request.row in rows and not _completed_import_row(rows[request.row]))]
@@ -166,14 +171,16 @@ def _lane(package, doc, row, steps):
 
 
 @core._api
-def publish(import_name, package, lanes, reason=""):
+def publish(import_name, package, lanes, reason="", snapshot=None):
 	"""Atomically publish a full run. Each lane has steps or an abstention note."""
 	agent = _agent()
 	if not isinstance(package, str) or not package.startswith(BANK_PREFIX):
 		raise ValueError("Bankimport-Paketkennungen beginnen mit BANK-.")
-	actions.import_document(import_name, "write")
+	permission = "read" if bank_dispatch.automatic(package) else "write"
+	actions.import_document(import_name, permission)
 	actions.lock_import(import_name)
-	doc = actions.import_document(import_name, "write", lock=True)
+	doc = actions.import_document(import_name, permission, lock=True)
+	bank_dispatch.check_package(agent, doc, package)
 	lanes = core._json(lanes, list)
 	rows = {row.name for row in doc.rows}
 	if (not rows or len(lanes) != len(rows) or any(not isinstance(lane, dict) or not isinstance(lane.get("row"), str) for lane in lanes)
@@ -185,6 +192,8 @@ def publish(import_name, package, lanes, reason=""):
 		if existing.agent != agent or existing.get("bank_run_hash") != request_hash:
 			frappe.throw("Paketkennung wird bereits verwendet.")
 		return {"package": package}
+	if (snapshot is not None or bank_dispatch.automatic(package)) and snapshot != bank_dispatch.snapshot(doc):
+		frappe.throw("Der Bankimport hat sich seit der Prüfung geändert. Bitte neu einlesen.")
 	previous = _latest(import_name, lock=True)
 	title = f"Kontoauszug {doc.title or doc.name} · {doc.bank_account}"[:140]
 	core._lock_package(package, create=True, package_meta={"title": title, "reason": reason,
@@ -213,13 +222,15 @@ def publish(import_name, package, lanes, reason=""):
 @core._api
 def answer_abstention(import_name, package, row, steps):
 	"""Answer an unbound request in the existing lane."""
-	_agent()
-	actions.import_document(import_name, "write")
+	agent = _agent()
+	permission = "read" if bank_dispatch.automatic(package) else "write"
+	actions.import_document(import_name, permission)
 	actions.lock_import(import_name)
-	doc = actions.import_document(import_name, "write", lock=True)
+	doc = actions.import_document(import_name, permission, lock=True)
 	if _latest(import_name, lock=True) != package:
 		core._deny()
 	_agent(package)
+	bank_dispatch.check_package(agent, doc, package)
 	core._lock_package(package)
 	if _completed_import_row(actions.row_document(doc, row), for_update=True):
 		frappe.throw("Für bereits gebuchte oder abgeschlossene Zeilen kann kein Vorschlag erstellt werden.")
@@ -232,11 +243,13 @@ def answer_abstention(import_name, package, row, steps):
 
 
 def revise(doc, old, payload, dependencies, meta):
-	_agent(doc.package)
+	agent = _agent(doc.package)
 	import_name = old["payload"]["import_name"]
 	if _latest(import_name, lock=True) != doc.package:
 		core._deny()
-	import_doc = actions.import_document(import_name, "write", lock=True)
+	permission = "read" if bank_dispatch.automatic(doc.package) else "write"
+	import_doc = actions.import_document(import_name, permission, lock=True)
+	bank_dispatch.check_package(agent, import_doc, doc.package)
 	payload = actions.operation(doc.action, payload, import_doc)
 	if doc.status == "Succeeded" or doc.target != payload["target"]:
 		frappe.throw("Ausgeführte Vorschläge und Importzeilen sind unveränderlich.")
@@ -386,7 +399,7 @@ def _bookkeeping_event(doc, kind, detail):
 
 
 def linked_voucher(row, doctype, name, source):
-	if frappe.conf.get("hv_proposals_synthetic_enabled") is not True or actions._executing_row.get() == row.name:
+	if not registry.bank_proposals_enabled(frappe.conf) or actions._executing_row.get() == row.name:
 		return
 	if not name or not row.parent:
 		return
@@ -423,7 +436,7 @@ def _step(doc, body, info):
 
 
 def overview(import_doc, rows):
-	if frappe.conf.get("hv_proposals_synthetic_enabled") is not True:
+	if not registry.bank_proposals_enabled(frappe.conf):
 		return None
 	messages = list(frappe.local.message_log)
 	try:

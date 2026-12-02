@@ -7,13 +7,26 @@ Menschen im Desk unter `/app/hv-proposals` mit dessen eigenen ERPNext-Rechten.
 
 ## 1. Produktive Aktivierung (getrennt vom synthetischen Piloten)
 
-Auf dem Produktivsystem **nur** `hv_proposals_enabled` aktivieren; `hv_proposals_synthetic_enabled`
-bleibt deaktiviert:
+Für allgemeine Dokumentvorschläge die Site so konfigurieren.
 
 ```bash
 bench --site <site> migrate
 bench --site <site> set-config --parse hv_proposals_enabled True
 ```
+
+Bankvorschläge haben einen eigenen Schalter. Für Vorschläge zu importierten Kontoauszügen
+auf der gewünschten Site zusätzlich oder unabhängig von den Dokumentvorschlägen aktivieren.
+
+```bash
+bench --site <site> set-config --parse hv_bank_proposals_enabled True
+```
+
+Der Schalter `hv_proposals_synthetic_enabled` gehört ausschließlich auf isolierte Testsites.
+Ein externer Agent mit `HV Proposal Agent`, Schreibrecht auf den betreffenden
+`Bankauszug Import` und Leserecht auf die verwendeten Belege kann ein Paket über
+`POST /api/method/hausverwaltung.proposals.bank_packages.publish` einreichen.
+Der Auftrag an den Agenten erfolgt separat. Im Bankimport prüft ein Mensch die
+Vorschläge je Zeile. „Übernehmen & buchen“ führt die gewählten Schritte aus.
 
 Anschließend die Web-Worker neu laden (`HUP` / Neustart), damit `site_config.json` aktiv wird.
 
