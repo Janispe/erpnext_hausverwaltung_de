@@ -866,19 +866,8 @@ def _get_wohnung_immobilie(wohnung: str | None) -> str | None:
 	return frappe.db.get_value("Wohnung", wohnung, "immobilie")
 
 
-@frappe.whitelist()
-def update_statuses_for_list() -> dict:
+def _reconcile_statuses(rows: list[dict], *, has_immobilie_column: bool) -> int:
 	updated = 0
-	has_immobilie_column = frappe.db.has_column("Mietvertrag", "immobilie")
-	fields = ["name", "wohnung", "von", "bis", "status", "docstatus"]
-	if has_immobilie_column:
-		fields.append("immobilie")
-	rows = frappe.get_all(
-		"Mietvertrag",
-		fields=fields,
-		filters={"docstatus": ["!=", 2]},
-		limit=0,
-	)
 	for row in rows:
 		values = {}
 		new_status = _compute_status_value(row.get("von"), row.get("bis"))
@@ -892,7 +881,41 @@ def update_statuses_for_list() -> dict:
 		if values:
 			frappe.db.set_value("Mietvertrag", row["name"], values, update_modified=False)
 			updated += 1
-	return {"updated": updated}
+	return updated
+
+
+def reconcile_statuses_scheduled() -> dict:
+	"""Nightly global status & property link reconciliation for all non-cancelled contracts."""
+	has_immobilie_column = frappe.db.has_column("Mietvertrag", "immobilie")
+	fields = ["name", "wohnung", "von", "bis", "status", "docstatus"]
+	if has_immobilie_column:
+		fields.append("immobilie")
+	rows = frappe.get_all(
+		"Mietvertrag",
+		fields=fields,
+		filters={"docstatus": ["!=", 2]},
+		limit=0,
+	)
+	return {"updated": _reconcile_statuses(rows, has_immobilie_column=has_immobilie_column)}
+
+
+@frappe.whitelist()
+def update_statuses_for_list() -> dict:
+	frappe.has_permission("Mietvertrag", "write", throw=True)
+	has_immobilie_column = frappe.db.has_column("Mietvertrag", "immobilie")
+	fields = ["name", "wohnung", "von", "bis", "status", "docstatus"]
+	if has_immobilie_column:
+		fields.append("immobilie")
+	rows = frappe.get_list(
+		"Mietvertrag",
+		fields=fields,
+		filters={"docstatus": ["!=", 2]},
+		limit=0,
+	)
+	writable_rows = [
+		row for row in rows if frappe.has_permission("Mietvertrag", "write", doc=row["name"])
+	]
+	return {"updated": _reconcile_statuses(writable_rows, has_immobilie_column=has_immobilie_column)}
 
 
 def sync_names_for_contact(doc, method: str | None = None) -> None:

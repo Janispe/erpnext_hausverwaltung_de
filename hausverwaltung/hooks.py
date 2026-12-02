@@ -412,7 +412,7 @@ scheduler_events = {
 		],
 		# Run shortly after midnight so reports are correct even without opening the list.
 		"1 0 * * *": [
-			"hausverwaltung.hausverwaltung.doctype.mietvertrag.mietvertrag.update_statuses_for_list",
+			"hausverwaltung.hausverwaltung.doctype.mietvertrag.mietvertrag.reconcile_statuses_scheduled",
 			"hausverwaltung.hausverwaltung.doctype.wohnung.wohnung.update_statuses_for_list",
 			"hausverwaltung.hausverwaltung.doctype.zahlungsplan.zahlungsplan.update_statuses_for_list",
 			"hausverwaltung.hausverwaltung.doctype.zahlungsplan.zahlungsplan.create_due_purchase_invoices_global",

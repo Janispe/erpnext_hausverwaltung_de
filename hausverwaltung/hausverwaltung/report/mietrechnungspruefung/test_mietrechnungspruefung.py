@@ -408,6 +408,11 @@ class TestRechnungNachVertragsende(unittest.TestCase):
         with (
             patch.object(report, "_get_contracts", return_value=[]),
             patch.object(report, "_get_contracts_ended_before", return_value=[ended]) as ended_loader,
+            patch.object(
+                report,
+                "_filter_contracts_by_company",
+                side_effect=lambda items, _company: items,
+            ),
             patch.object(report, "_get_staffelmieten_by_contract", return_value={}),
             patch.object(report, "_get_part_months_by_contract", return_value={}),
             patch.object(report, "get_bk_regelungen_for_contracts", return_value={}),
@@ -432,3 +437,62 @@ class TestRechnungNachVertragsende(unittest.TestCase):
     def test_fully_credited_invoice_after_contract_end_is_not_an_issue(self):
         rows = self._run({("MV-1", "Miete"): {"invoice_names": ["SINV-NOV", "SINV-NOV-RET"], "actual_amount": 0.0}})
         self.assertEqual(rows, [])
+
+
+class TestMandantenFilterung(unittest.TestCase):
+    def test_filter_contracts_by_company_keeps_only_matching_company_contracts(self):
+        contracts = [
+            frappe._dict(name="MV-A", kunde="Cust A", wohnung="WHG-A"),
+            frappe._dict(name="MV-B", kunde="Cust B", wohnung="WHG-B"),
+            frappe._dict(name="MV-ERR", kunde="Cust C", wohnung="WHG-ERR"),
+        ]
+        company_map = {
+            "WHG-A": ("Company A", None),
+            "WHG-B": ("Company B", None),
+            "WHG-ERR": (None, "Mehrdeutige Zuordnung"),
+        }
+        with patch.object(report, "_companies_by_wohnung", return_value=company_map) as resolver:
+            filtered = report._filter_contracts_by_company(contracts, "Company A")
+
+        resolver.assert_called_once_with({"WHG-A", "WHG-B", "WHG-ERR"})
+        self.assertEqual([c.name for c in filtered], ["MV-A"])
+
+    def test_execute_excludes_foreign_company_contracts_before_auditing(self):
+        active_a = frappe._dict(
+            name="MV-A", kunde="Cust A", wohnung="WHG-A", von=date(2026, 1, 1), bis=None
+        )
+        active_b = frappe._dict(
+            name="MV-B", kunde="Cust B", wohnung="WHG-B", von=date(2026, 1, 1), bis=None
+        )
+        ended_b = frappe._dict(
+            name="MV-B-OLD",
+            kunde="Cust B Old",
+            wohnung="WHG-B",
+            von=date(2025, 1, 1),
+            bis=date(2026, 1, 31),
+        )
+        company_map = {
+            "WHG-A": ("Company A", None),
+            "WHG-B": ("Company B", None),
+        }
+        with (
+            patch.object(report, "_get_contracts", return_value=[active_a, active_b]),
+            patch.object(report, "_get_contracts_ended_before", return_value=[ended_b]),
+            patch.object(report, "_companies_by_wohnung", return_value=company_map),
+            patch.object(report, "_get_staffelmieten_by_contract", return_value={}),
+            patch.object(report, "_get_part_months_by_contract", return_value={}),
+            patch.object(report, "get_bk_regelungen_for_contracts", return_value={}),
+            patch.object(report, "_get_invoice_map_for_month", return_value={}) as invoice_loader,
+            patch.object(
+                report,
+                "_expected_amounts_for_month",
+                return_value={"Miete": 500.0, "Betriebskosten": 0.0, "Heizkosten": 0.0},
+            ),
+            patch.object(report, "enrich_link_titles"),
+        ):
+            _columns, rows = report.execute(
+                {"company": "Company A", "from_month": "2026-05-01", "to_month": "2026-05-01"}
+            )
+
+        self.assertEqual([c.name for c in invoice_loader.call_args.kwargs["contracts"]], ["MV-A"])
+        self.assertEqual([r["mietvertrag"] for r in rows], ["MV-A"])

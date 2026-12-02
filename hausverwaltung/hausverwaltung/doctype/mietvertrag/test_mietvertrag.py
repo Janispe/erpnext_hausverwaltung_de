@@ -603,12 +603,14 @@ class TestMietvertrag(unittest.TestCase):
 			return None
 
 		with patch("frappe.db.has_column", return_value=True), \
-			 patch("frappe.get_all", return_value=rows), \
+			 patch("frappe.get_list", return_value=rows) as get_list, \
+			 patch("frappe.has_permission", return_value=True), \
 			 patch("frappe.db.get_value", side_effect=get_value), \
 			 patch("frappe.db.set_value") as set_value, \
 			 patch.object(mietvertrag, "today", return_value="2026-06-10"):
 			result = mietvertrag.update_statuses_for_list()
 
+		get_list.assert_called_once()
 		self.assertEqual(result, {"updated": 1})
 		set_value.assert_called_once_with(
 			"Mietvertrag",
@@ -803,3 +805,43 @@ class TestMietvertragDatabaseIntegration(unittest.TestCase):
 			)
 		finally:
 			frappe.db.rollback(save_point=savepoint)
+
+	def test_update_statuses_for_list_requires_write_permission(self):
+		with patch.object(
+			frappe, "has_permission", side_effect=frappe.PermissionError
+		) as has_perm:
+			with self.assertRaises(frappe.PermissionError):
+				mietvertrag.update_statuses_for_list()
+		has_perm.assert_called_once_with("Mietvertrag", "write", throw=True)
+
+	def test_update_statuses_for_list_enforces_per_record_write_permission(self):
+		rows = [
+			frappe._dict(name="MV-1", wohnung="WHG-1", von="2026-01-01", bis=None, status="Zukunft", immobilie=None),
+			frappe._dict(name="MV-2", wohnung="WHG-2", von="2026-01-01", bis=None, status="Zukunft", immobilie=None),
+		]
+
+		def has_perm(doctype, ptype="read", doc=None, throw=False):
+			if doc is None:
+				return True
+			return doc == "MV-1"
+
+		with (
+			patch.object(frappe, "has_permission", side_effect=has_perm),
+			patch("frappe.db.has_column", return_value=True),
+			patch("frappe.get_list", return_value=rows),
+			patch("frappe.db.get_value", return_value="IMM-1"),
+			patch("frappe.db.set_value") as set_value,
+			patch.object(mietvertrag, "today", return_value="2026-06-10"),
+		):
+			result = mietvertrag.update_statuses_for_list()
+
+		self.assertEqual(result, {"updated": 1})
+		set_value.assert_called_once_with(
+			"Mietvertrag",
+			"MV-1",
+			{"status": "Läuft", "immobilie": "IMM-1"},
+			update_modified=False,
+		)
+
+	def test_reconcile_statuses_scheduled_is_not_whitelisted(self):
+		self.assertNotIn(mietvertrag.reconcile_statuses_scheduled, frappe.whitelisted)

@@ -104,5 +104,25 @@ class TestMistralConversationStreaming(unittest.TestCase):
 		self.assertEqual(seen[-1][0]["event"], "conversation.response.done")
 
 
+class TestMistralClientPermissions(unittest.TestCase):
+	def test_set_mistral_api_key_requires_system_manager_and_write_permission(self):
+		with patch.object(mistral_client.frappe, "only_for", side_effect=PermissionError("denied")) as only_for:
+			with self.assertRaises(PermissionError):
+				mistral_client.set_mistral_api_key("secret-key")
+		only_for.assert_called_once_with("System Manager")
+
+	def test_set_mistral_api_key_checks_settings_write_permission(self):
+		with (
+			patch.object(mistral_client.frappe, "only_for") as only_for,
+			patch.object(
+				mistral_client.frappe, "has_permission", side_effect=PermissionError("no write")
+			) as has_perm,
+		):
+			with self.assertRaises(PermissionError):
+				mistral_client.set_mistral_api_key("secret-key")
+		only_for.assert_called_once_with("System Manager")
+		has_perm.assert_called_once_with("Hausverwaltung Einstellungen", "write", throw=True)
+
+
 if __name__ == "__main__":
 	unittest.main()

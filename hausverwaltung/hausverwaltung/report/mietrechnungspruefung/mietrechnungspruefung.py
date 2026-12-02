@@ -6,6 +6,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_months, cint, flt, formatdate, get_first_day, get_last_day, getdate
 
+from hausverwaltung.hausverwaltung.utils.booking_integrity_audit import _companies_by_wohnung
 from hausverwaltung.hausverwaltung.utils.betriebskostenregelung import (
     BK_REGELUNG_VORAUSZAHLUNG,
     get_bk_regelung_from_rows,
@@ -52,11 +53,14 @@ def execute(filters=None):
     period_start = from_month
     period_end = get_last_day(to_month)
 
-    contracts = _get_contracts(period_start=period_start, period_end=period_end)
+    contracts = _filter_contracts_by_company(
+        _get_contracts(period_start=period_start, period_end=period_end),
+        company,
+    )
     staffel_by_contract = _get_staffelmieten_by_contract([c.name for c in contracts])
     part_month_by_contract = _get_part_months_by_contract([c.name for c in contracts])
     bk_regelungen_by_contract = get_bk_regelungen_for_contracts([c.name for c in contracts])
-    ended_contracts = _get_contracts_ended_before(to_month)
+    ended_contracts = _filter_contracts_by_company(_get_contracts_ended_before(to_month), company)
 
     rows = []
     for month_start in month_starts:
@@ -164,6 +168,18 @@ def _iter_month_starts(from_month: date, to_month: date) -> list[date]:
         out.append(current)
         current = add_months(current, 1)
     return out
+
+
+def _filter_contracts_by_company(contracts: list[frappe._dict], company: str) -> list[frappe._dict]:
+    if not contracts or not company:
+        return contracts
+    wohnungen = {c.get("wohnung") for c in contracts if c.get("wohnung")}
+    company_by_wohnung = _companies_by_wohnung(wohnungen)
+    return [
+        c
+        for c in contracts
+        if c.get("wohnung") and company_by_wohnung.get(c.get("wohnung"), (None, None))[0] == company
+    ]
 
 
 def _get_contracts(period_start: date, period_end: date) -> list[frappe._dict]:

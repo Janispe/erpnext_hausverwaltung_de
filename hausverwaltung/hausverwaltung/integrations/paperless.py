@@ -106,6 +106,8 @@ def enqueue_paperless_export(doc, method: str | None = None) -> None:
 @frappe.whitelist()
 def trigger_manual_paperless_export(communication: str) -> str:
 	"""Manual trigger to export a Communication to Paperless via a UI button."""
+	is_damage_comm = bool(communication and protected_issue("Communication", communication))
+	frappe.has_permission("Communication", "read" if is_damage_comm else "write", throw=True)
 	config = PaperlessConfig.from_conf()
 	if not config:
 		frappe.throw(_("Paperless NGX ist nicht konfiguriert."))
@@ -115,8 +117,7 @@ def trigger_manual_paperless_export(communication: str) -> str:
 	except Exception:
 		frappe.throw(_("Kommunikation konnte nicht geladen werden."))
 
-	if protected_issue("Communication", doc.name):
-		doc.check_permission("read")
+	doc.check_permission("read" if protected_issue("Communication", doc.name) else "write")
 	if not _is_incoming_email(doc):
 		frappe.throw(_("Nur eingehende E-Mails können exportiert werden."))
 
@@ -134,10 +135,10 @@ def trigger_manual_paperless_export(communication: str) -> str:
 def get_paperless_link(communication: str) -> dict:
 	"""Return the most recent Paperless link for a Communication together with export status."""
 	result: dict[str, str | None] = {"link": None, "status": None, "last_error": None}
+	frappe.has_permission("Communication", "read", throw=True)
 	if not communication:
 		return result
-
-	if protected_issue("Communication", communication):
+	if protected_issue("Communication", communication) or frappe.db.exists("Communication", communication):
 		frappe.get_doc("Communication", communication).check_permission("read")
 
 	# Prefer the dedicated link file that is attached during export.

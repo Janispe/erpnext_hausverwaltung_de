@@ -89,6 +89,17 @@ class TestCompanyDepartmentRoot(unittest.TestCase):
 			controller().create_default_departments()
 		self.doc.insert.assert_called_once()
 
+	def test_missing_root_uses_translated_department_root_name_when_available(self):
+		self.frappe._ = Mock(side_effect=lambda label: "Alle Abteilungen" if label == "All Departments" else label)
+		self.assertEqual(self.company.create_default_departments(), "original-result")
+		self.frappe.get_doc.assert_called_once_with({
+			"doctype": "Department",
+			"department_name": "Alle Abteilungen",
+			"company": "",
+			"is_group": 1,
+			"parent_department": "",
+		})
+
 	def test_v16_hook_uses_cooperative_extension_not_company_override(self):
 		values = {}
 		for node in ast.parse((ROOT / "hausverwaltung/hooks.py").read_text()).body:
