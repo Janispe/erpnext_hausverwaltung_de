@@ -20,6 +20,7 @@ REQUIRED = (
     "normalize_agent_readonly_permissions",
     "migrate_immobilie_accounts_to_child_tables",
     "create_mieter_anrede_vorname_nachname_baustein",
+    "add_dunning_dispatch_field",
 )
 
 

@@ -3227,3 +3227,17 @@ button { font-family: inherit; }
   .mh-letter-page { border: 0 !important; box-shadow: none !important; padding: 0 !important; }
   body { background: #fff !important; }
 }
+
+.mh-email-recipients {
+  min-width: 0;
+  margin: 12px 0;
+  padding: 8px 12px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.mh-email-recipients .mh-check-inline {
+  display: flex;
+  margin: 4px 0;
+}

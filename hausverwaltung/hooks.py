@@ -234,6 +234,7 @@ extend_doctype_class = {
 }
 
 override_doctype_class = {
+	"Email Queue": "hausverwaltung.hausverwaltung.overrides.email_queue.DunningAwareEmailQueue",
 	"Dunning": "hausverwaltung.hausverwaltung.overrides.dunning.CustomDunning",
 	"Payment Entry": "hausverwaltung.hausverwaltung.overrides.payment_entry.CustomPaymentEntry",
 	"Journal Entry": "hausverwaltung.hausverwaltung.overrides.journal_entry.CustomJournalEntry",
@@ -292,9 +293,13 @@ doc_events = {
 			"hausverwaltung.hausverwaltung.utils.dunning_creation.validate_dunning_before_submit",
 			"hausverwaltung.hausverwaltung.doctype.dunning.validate_dunning_fee_booking_before_submit",
 		],
-		"before_cancel": "hausverwaltung.hausverwaltung.doctype.dunning.validate_dunning_fee_invoice_can_cancel",
+		"before_cancel": [
+			"hausverwaltung.hausverwaltung.page.mahnung_workflow.mahnung_workflow.validate_dunning_dispatch_can_cancel",
+			"hausverwaltung.hausverwaltung.doctype.dunning.validate_dunning_fee_invoice_can_cancel",
+		],
 		"on_submit": "hausverwaltung.hausverwaltung.doctype.dunning.create_dunning_fee_invoice",
 		"on_cancel": "hausverwaltung.hausverwaltung.doctype.dunning.cancel_dunning_fee_invoice",
+		"on_trash": "hausverwaltung.hausverwaltung.doctype.hv_dunning_dispatch.hv_dunning_dispatch.delete_dispatch",
 	},
 	"Dunning Type": {
 		"validate": "hausverwaltung.hausverwaltung.doctype.dunning.validate_dunning_type_serienbrief_werte",

@@ -48,6 +48,11 @@
   "bankimport_exact_match_toleranz_tage",
   "mahnung_section",
   "mahnung_basiszins",
+  "mahnung_brief_standard",
+  "mahnung_brief_teilzahlung",
+  "mahnung_brief_staffelmiete",
+  "mahnung_brief_bk_nachzahlung",
+  "mahnung_brief_hk_nachzahlung",
   "trennstreifen_section",
   "trennstreifen_qr_base_url",
   "ui_section",
@@ -323,6 +328,41 @@
    "fieldname": "mahnung_basiszins",
    "fieldtype": "Float",
    "label": "Basiszinssatz (%)"
+  },
+  {
+   "description": "Optionaler Vorschlag bei vollständig offenen Mietrechnungen und gleichbleibender Monatsmiete im Mietvertrag.",
+   "fieldname": "mahnung_brief_standard",
+   "fieldtype": "Link",
+   "label": "Briefempfehlung bei vollständig offenen Mietrechnungen",
+   "options": "Serienbrief Vorlage"
+  },
+  {
+   "description": "Optionaler Vorschlag, wenn die offenen Salden aller ausgewählten Mietrechnungen durch zugeordnete Teilzahlungen erklärt sind.",
+   "fieldname": "mahnung_brief_teilzahlung",
+   "fieldtype": "Link",
+   "label": "Briefempfehlung bei Teilzahlung",
+   "options": "Serienbrief Vorlage"
+  },
+  {
+   "description": "Optionaler Vorschlag bei einer laufenden Monatsmiete mit erfassten zukünftigen Mietsteigerungen. Bei konkurrierenden Regeln erfolgt die Auswahl manuell.",
+   "fieldname": "mahnung_brief_staffelmiete",
+   "fieldtype": "Link",
+   "label": "Briefempfehlung bei Staffelmiete",
+   "options": "Serienbrief Vorlage"
+  },
+  {
+   "description": "Optionaler Vorschlag bei ausschließlicher Auswahl von Betriebskosten-Nachforderungen.",
+   "fieldname": "mahnung_brief_bk_nachzahlung",
+   "fieldtype": "Link",
+   "label": "Briefempfehlung bei Betriebskosten-Nachforderung",
+   "options": "Serienbrief Vorlage"
+  },
+  {
+   "description": "Optionaler Vorschlag bei ausschließlicher Auswahl von Heizkosten-Nachforderungen.",
+   "fieldname": "mahnung_brief_hk_nachzahlung",
+   "fieldtype": "Link",
+   "label": "Briefempfehlung bei Heizkosten-Nachforderung",
+   "options": "Serienbrief Vorlage"
   },
   {
    "fieldname": "trennstreifen_section",

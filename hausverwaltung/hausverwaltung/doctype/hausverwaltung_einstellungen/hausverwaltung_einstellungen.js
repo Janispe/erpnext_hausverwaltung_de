@@ -15,5 +15,9 @@ frappe.ui.form.on("Hausverwaltung Einstellungen", {
 		};
 
 		["miete_income_account", "bk_income_account", "hk_income_account"].forEach(set_account_query);
+		for (const field of ["mahnung_brief_standard", "mahnung_brief_teilzahlung", "mahnung_brief_staffelmiete",
+			"mahnung_brief_bk_nachzahlung", "mahnung_brief_hk_nachzahlung"]) {
+			frm.set_query(field, () => ({ filters: { haupt_verteil_objekt: "Dunning" } }));
+		}
 	},
 });

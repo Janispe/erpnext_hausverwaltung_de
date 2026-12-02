@@ -71,6 +71,16 @@ def reject_duplicate_dunning(invoice_names, posting_date=None, *, exclude_dunnin
 		)
 
 
+def prepare_dunning_validation(doc) -> None:
+	"""Run the installed ERPNext currency and fee logic before the app's checks."""
+	if set_dunning_fee := getattr(doc, "set_dunning_fee", None):
+		doc.validate_currency()
+		set_dunning_fee()
+	else:
+		# Older ERPNext validates invoice currency and uses the stored fee as-is.
+		doc.validate_same_currency()
+
+
 def resolve_legacy_dunning_before_validate(doc, method=None) -> None:
 	"""Resolve stored legacy drafts before ERPNext validates schedule links.
 
@@ -81,8 +91,7 @@ def resolve_legacy_dunning_before_validate(doc, method=None) -> None:
 		return
 	# These Core setters normally precede reference validation. Run them here
 	# too so current currency/type fees cannot enter the fee-free fallback.
-	doc.validate_currency()
-	doc.set_dunning_fee()
+	prepare_dunning_validation(doc)
 	validate_dunning_before_submit(doc)
 
 

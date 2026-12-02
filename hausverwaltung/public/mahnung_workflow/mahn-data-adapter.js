@@ -29,6 +29,79 @@
 
   const templateAfterSelection = (currentKey, recommendedKey, manual) => manual ? currentKey : recommendedKey;
 
+  function letterRecommendationFor(mieter, selected, rules) {
+    const invoices = (mieter?.posten || []).filter((row) => selected.has(row.beleg));
+    if (!invoices.length) return { hint: "Wählen Sie mindestens einen offenen Posten aus." };
+    const kinds = new Set(invoices.map((row) => row.brief_forderungsart));
+    const manual = (reason) => ({ hint: `${reason} Bitte wählen Sie eine Vorlage.` });
+    if (kinds.size > 1 || kinds.has("gemischt")) {
+      return manual("Die Auswahl enthält unterschiedliche oder nicht eindeutig zugeordnete Forderungen.");
+    }
+
+    const [kind] = kinds;
+    const settlement = { bk_nachzahlung: "Betriebskosten", hk_nachzahlung: "Heizkosten" }[kind];
+    if (settlement) {
+      return rules[kind]
+        ? { name: rules[kind], hint: `Die ausgewählten Rechnungen sind Nachforderungen aus der ${settlement}abrechnung.` }
+        : manual(`Für die ${settlement}-Nachforderung ist keine passende Briefvorlage verfügbar.`);
+    }
+    if (kind === "sonstige") return manual("Für sonstige Forderungen ist keine automatische Briefempfehlung eingerichtet.");
+    if (kind !== "miete") return manual("Die Forderungsart der ausgewählten Rechnungen ist nicht eindeutig belegt.");
+
+    const payments = new Set(invoices.map((row) => row.brief_anlass_zahlung));
+    if (payments.size !== 1 || payments.has(null) || payments.has(undefined) || !mieter.brief_anlass_miete) {
+      return { hint: "Die Zahlungsstände der Mietforderungen oder die Mietkonditionen sind gemischt oder nicht eindeutig. Bitte wählen Sie eine Vorlage." };
+    }
+
+    const partial = payments.has("teilzahlung");
+    const stepped = mieter.brief_anlass_miete === "staffelmiete";
+    const matches = [];
+    if (partial && rules.teilzahlung) {
+      matches.push({ name: rules.teilzahlung, reason: "Für alle ausgewählten Mietrechnungen sind Teilzahlungen gebucht." });
+    }
+    if (stepped && rules.staffelmiete) {
+      matches.push({ name: rules.staffelmiete, reason: "Die ausgewählten Rechnungen betreffen laufende Miete. Im Mietvertrag sind künftige Mietstaffeln erfasst." });
+    }
+    if (!partial && !stepped && rules.standard) {
+      matches.push({ name: rules.standard, reason: "Alle ausgewählten Mietrechnungen sind vollständig offen und die Monatsmiete ist gleichbleibend." });
+    }
+    if (matches.length > 1) {
+      return { hint: "Mehrere Briefregeln treffen zu: Teilzahlung und Staffelmiete. Bitte wählen Sie eine Vorlage." };
+    }
+    if (!matches.length) return { hint: "Für diesen Mietanlass ist keine passende Briefvorlage verfügbar. Bitte wählen Sie eine Vorlage." };
+    const [{ name, reason }] = matches;
+    return { name, hint: reason };
+  }
+
+  function invoiceSelectionFromUrl(query) {
+    const params = new URLSearchParams(query);
+    const repeated = params.getAll("invoice");
+    return new Set((repeated.length ? repeated : (params.get("invoices") || "").split(",")).map((s) => s.trim()).filter(Boolean));
+  }
+
+  function selectedOpenInvoices(posten, requested) {
+    const available = (posten || []).map((p) => p.beleg);
+    return new Set(requested?.size ? available.filter((name) => requested.has(name)) : available);
+  }
+
+  function stageWithLetter(stage, letter) {
+    if (!letter || letter.name === stage.serienbrief_vorlage) return stage;
+    const stageVariables = stage.stufen_variablen || [];
+    const base = stageVariables.filter((v) => ["frist_tage", "mahngebuehr", "kontonummer"].includes(v.name));
+    const variables = letter.variablen.map((v) => {
+      const stageVariable = stageVariables.find((item) => item.name === v.name);
+      const defaultValue = v.has_path
+        ? (stageVariable?.configured ? stageVariable.default : null)
+        : (v.default ?? stageVariable?.default ?? "");
+      return { ...v, default: defaultValue };
+    });
+    return {
+      ...stage, serienbrief_vorlage: letter.name,
+      variablen: [...base.filter((v) => !variables.some((item) => item.name === v.name)), ...variables],
+      variablenbelegungen: letter.variablenbelegungen,
+    };
+  }
+
   function createSubmissionGate() {
     let pending = false;
     return async (action, onBusy) => {
@@ -92,6 +165,8 @@
       mieter: ctx.mieter,
       vorlagen,
       vorlageByKey,
+      briefvorlagen: ctx.briefvorlagen || [],
+      briefregeln: ctx.briefregeln || {},
       naechsteVorlageKey: (stufe) => {
         const nextStage = Math.min(3, Math.max(0, Number(stufe || 0)));
         return byStage.get(nextStage) || byStage.get(Math.min(3, nextStage + 1)) || fallbackKey;
@@ -107,7 +182,11 @@
   }
 
   window.MAHN_ADAPTER = {
+    invoiceSelectionFromUrl,
+    selectedOpenInvoices,
+    stageWithLetter,
     recommendationFor,
+    letterRecommendationFor,
     templateAfterSelection,
     createSubmissionGate,
     async loadInitial() {
